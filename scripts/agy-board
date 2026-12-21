@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Terminal dashboard for monitoring Antigravity sessions tracked by global hooks."""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+
+CACHE_DIR = Path.home() / ".cache"
+STATE_FILE = CACHE_DIR / "agy-sessions.json"
+EVENTS_FILE = CACHE_DIR / "agy-events.log"
+
+# ANSI color codes
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RED = "\033[31m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+BLUE = "\033[34m"
+MAGENTA = "\033[35m"
+CYAN = "\033[36m"
+WHITE = "\033[37m"
+
+STATUS_ORDER = {
+    "RUNNING": 0,
+    "BG_WAIT": 1,
+    "ERROR": 2,
+    "DONE": 3,
+    "CANCELED": 4,
+    "IDLE": 5,
+}
+
+STATUS_STYLE = {
+    "RUNNING": (f"{BOLD}{CYAN}", "● RUNNING "),
+    "BG_WAIT": (f"{BOLD}{YELLOW}", "◐ BG_WAIT "),
+    "ERROR":   (f"{BOLD}{RED}", "✖ ERROR   "),
+    "DONE":    (f"{BOLD}{GREEN}", "✔ DONE    "),
+    "CANCELED":(f"{DIM}{MAGENTA}", "◌ CANCELED"),
+    "IDLE":    (f"{DIM}{WHITE}", "○ IDLE    "),
+}
+
+
+def disp_width(s: str) -> int:
+    w = 0
+    for ch in s:
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            w += 2
+        else:
+            w += 1
+    return w
+
+
+def pad_or_trim(s: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    out = []
+    cur = 0
+    for ch in s:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cur + cw > width:
+            if width >= 2:
+                while out and cur > width - 1:
+                    last = out.pop()
+                    cur -= 2 if unicodedata.east_asian_width(last) in ("W", "F") else 1
+                out.append("…")
+                cur += 1
+            break
+        out.append(ch)
+        cur += cw
+    return "".join(out) + (" " * max(0, width - cur))
+
+
+def fmt_duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{h}h{m:02d}m"
+    d, h = divmod(h, 24)
+    return f"{d}d{h}h"
+
+
+def load_sessions() -> dict:
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data.get("sessions", {}) if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_events(limit: int = 8) -> list:
+    if not EVENTS_FILE.exists():
+        return []
+    try:
+        lines = EVENTS_FILE.read_text(encoding="utf-8").splitlines()
+        out = []
+        for line in lines[-limit:]:
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+        return out
+    except Exception:
+        return []
+
+
+def clear_finished() -> int:
+    if not STATE_FILE.exists():
+        return 0
+    sessions = load_sessions()
+    before = len(sessions)
+    kept = {k: v for k, v in sessions.items() if v.get("status") in ("RUNNING", "BG_WAIT")}
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(tmp, STATE_FILE)
+    return before - len(kept)
+
+
+def render(show_all: bool = False, event_limit: int = 6, watch_interval: float = 0) -> str:
+    now = time.time()
+    sessions = load_sessions()
+    term_w = max(80, shutil.get_terminal_size((100, 30)).columns)
+
+    items = list(sessions.values())
+    if not show_all:
+        cutoff = now - 24 * 3600
+        items = [
+            it for it in items
+            if it.get("status") in ("RUNNING", "BG_WAIT") or it.get("updatedAt", 0) >= cutoff
+        ]
+
+    items.sort(
+        key=lambda it: (
+            STATUS_ORDER.get(it.get("status", "IDLE"), 99),
+            -(it.get("updatedAt", 0)),
+        )
+    )
+
+    counts = {"RUNNING": 0, "BG_WAIT": 0, "DONE": 0, "ERROR": 0, "OTHER": 0}
+    for it in items:
+        st = it.get("status", "IDLE")
+        if st in counts:
+            counts[st] += 1
+        else:
+            counts["OTHER"] += 1
+
+    lines = []
+    now_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
+    title = f"{BOLD}Antigravity Session Board{RESET}  {DIM}{now_str}{RESET}"
+    if watch_interval > 0:
+        title += f"  {DIM}(刷新: {watch_interval:g}s | Ctrl-C 退出){RESET}"
+    lines.append(title)
+
+    summary = (
+        f"  {BOLD}{CYAN}● 运行中: {counts['RUNNING']}{RESET}   "
+        f"{BOLD}{YELLOW}◐ 后台等待: {counts['BG_WAIT']}{RESET}   "
+        f"{BOLD}{GREEN}✔ 已完成: {counts['DONE']}{RESET}   "
+        f"{BOLD}{RED}✖ 出错: {counts['ERROR']}{RESET}"
+    )
+    lines.append(summary)
+    lines.append(DIM + "─" * min(term_w, 120) + RESET)
+
+    w_status = 11
+    w_id = 9
+    w_ws = 22
+    w_time = 10
+    w_task = max(20, min(term_w, 120) - (w_status + w_id + w_ws + w_time + 8))
+
+    header = (
+        f"{BOLD}"
+        f"{pad_or_trim('状态', w_status)}  "
+        f"{pad_or_trim('会话ID', w_id)}  "
+        f"{pad_or_trim('工作区', w_ws)}  "
+        f"{pad_or_trim('耗时/更新', w_time)}  "
+        f"{pad_or_trim('最近任务', w_task)}"
+        f"{RESET}"
+    )
+    lines.append(header)
+
+    if not items:
+        lines.append(f"  {DIM}(暂无会话记录 —— 新的 Antigravity 会话启动或下一轮交互后会自动上报){RESET}")
+    else:
+        for it in items:
+            st = it.get("status", "IDLE")
+            color, badge = STATUS_STYLE.get(st, (DIM, f"? {st:<8}"))
+            cid = (it.get("id") or "-")[:8]
+            ws = it.get("workspace") or "-"
+            since = it.get("statusSince") or it.get("updatedAt") or now
+            elapsed = fmt_duration(now - since)
+            time_col = f"跑了 {elapsed}" if st in ("RUNNING", "BG_WAIT") else f"{elapsed}前"
+            task = it.get("task") or "-"
+            if st == "ERROR" and it.get("error"):
+                task = f"[ERR: {it['error']}] {task}"
+
+            row = (
+                f"{color}{pad_or_trim(badge, w_status)}{RESET}  "
+                f"{DIM}{pad_or_trim(cid, w_id)}{RESET}  "
+                f"{pad_or_trim(ws, w_ws)}  "
+                f"{pad_or_trim(time_col, w_time)}  "
+                f"{pad_or_trim(task, w_task)}"
+            )
+            lines.append(row)
+
+    events = load_events(event_limit)
+    if events:
+        lines.append("")
+        lines.append(f"{BOLD}最近动态{RESET}")
+        lines.append(DIM + "─" * min(term_w, 120) + RESET)
+        for ev in reversed(events):
+            st = ev.get("status", "IDLE")
+            color, badge = STATUS_STYLE.get(st, (DIM, st))
+            t = ev.get("time", "--:--:--")
+            ws = ev.get("workspace", "-")
+            cid = ev.get("cid", "")
+            task = ev.get("task", "")
+            ev_line = f"  {DIM}{t}{RESET}  {color}{badge.strip():<10}{RESET}  {pad_or_trim(ws, 18)}  {DIM}{cid}{RESET}  {pad_or_trim(task, max(16, min(term_w, 120) - 52))}"
+            lines.append(ev_line)
+
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Antigravity 终端会话状态看板")
+    parser.add_argument("-w", "--watch", action="store_true", help="持续刷新看板（实时监控模式）")
+    parser.add_argument("-i", "--interval", type=float, default=1.0, help="watch 模式刷新间隔（秒，默认 1.0）")
+    parser.add_argument("-a", "--all", action="store_true", help="显示超过 24 小时的历史已完成会话")
+    parser.add_argument("--clear", action="store_true", help="清理已完成/已结束的会话记录")
+    parser.add_argument("--no-bell", action="store_true", help="watch 模式下会话完成时不响铃")
+    parser.add_argument("--json", action="store_true", help="以原始 JSON 输出当前状态")
+    args = parser.parse_args()
+
+    if args.clear:
+        removed = clear_finished()
+        print(f"已清理 {removed} 条已结束的会话记录。")
+        return
+
+    if args.json:
+        print(json.dumps(load_sessions(), ensure_ascii=False, indent=2))
+        return
+
+    if not args.watch:
+        print(render(show_all=args.all))
+        return
+
+    prev_statuses = {k: v.get("status") for k, v in load_sessions().items()}
+    try:
+        while True:
+            cur_sessions = load_sessions()
+            ring = False
+            if not args.no_bell:
+                for cid, entry in cur_sessions.items():
+                    st = entry.get("status")
+                    prev = prev_statuses.get(cid)
+                    if prev in ("RUNNING", "BG_WAIT") and st in ("DONE", "ERROR"):
+                        ring = True
+            prev_statuses = {k: v.get("status") for k, v in cur_sessions.items()}
+
+            output = render(show_all=args.all, watch_interval=args.interval)
+            sys.stdout.write("\033[H\033[J" + output + ("\a" if ring else "") + "\n")
+            sys.stdout.flush()
+            time.sleep(max(0.2, args.interval))
+    except KeyboardInterrupt:
+        print()
+
+
+if __name__ == "__main__":
+    main()

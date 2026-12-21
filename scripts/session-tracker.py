@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Antigravity lifecycle hook script that tracks session states for agy-board."""
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+try:
+    import clawd_daily_db as daily_db
+except Exception:
+    daily_db = None
+
+LONG_TASK_NOTIFY_SECONDS = 20.0
+
+CACHE_DIR = Path.home() / ".cache"
+STATE_FILE = CACHE_DIR / "agy-sessions.json"
+LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
+EVENTS_FILE = CACHE_DIR / "agy-events.log"
+CLAWD_RUNTIME_FILE = Path.home() / ".clawd" / "runtime.json"
+MAX_EVENT_LINES = 200
+PRUNE_AFTER_SECONDS = 7 * 24 * 3600  # 7 days
+
+
+def get_clawd_port() -> int:
+    try:
+        if CLAWD_RUNTIME_FILE.exists():
+            rt = json.loads(CLAWD_RUNTIME_FILE.read_text(encoding="utf-8"))
+            port = int(rt.get("port", 0))
+            if 1024 <= port <= 65535:
+                return port
+    except Exception:
+        pass
+    return 0
+
+
+def forward_to_clawd(payload: dict) -> None:
+    port = get_clawd_port()
+    if not port:
+        return
+    event = payload.get("hookEventName") or ""
+    cid = payload.get("conversationId") or ""
+    if not cid or not event:
+        return
+
+    paths = payload.get("workspacePaths") or []
+    cwd = paths[0] if paths else (payload.get("cwd") or "")
+    has_err = bool(payload.get("error"))
+    reason = str(payload.get("terminationReason") or "").lower()
+
+    if event == "PreInvocation":
+        state, ev_name = "thinking", "UserPromptSubmit"
+    elif event == "PostToolUse":
+        if has_err:
+            state, ev_name = "error", "PostToolUseFailure"
+        else:
+            state, ev_name = "working", "PostToolUse"
+    elif event == "Stop":
+        if payload.get("fullyIdle") is False:
+            state, ev_name = "working", "PostToolUse"
+        elif has_err or "error" in reason or "fail" in reason:
+            state, ev_name = "error", "StopFailure"
+        else:
+            state, ev_name = "attention", "Stop"
+    else:
+        return
+
+    body = {
+        "state": state,
+        "session_id": f"antigravity:{cid}",
+        "event": ev_name,
+        "agent_id": "antigravity-cli",
+    }
+    if cwd:
+        body["cwd"] = cwd
+
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/state",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.3):
+            pass
+    except Exception:
+        pass
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def fmt_local_time(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+
+def short_workspace(payload: dict) -> str:
+    paths = payload.get("workspacePaths") or []
+    cwd = payload.get("cwd") or ""
+    raw = paths[0] if paths else cwd
+    if not raw:
+        return "-"
+    p = Path(raw)
+    name = p.name or str(p)
+    parent = p.parent.name if p.parent and p.parent != p else ""
+    if parent and parent not in ("home", os.environ.get("USER", "")):
+        return f"{parent}/{name}"
+    return name
+
+
+def clean_text(text: str, max_len: int = 120) -> str:
+    if not text:
+        return ""
+    text = " ".join(text.split())
+    if len(text) > max_len:
+        return text[: max_len - 1] + "…"
+    return text
+
+
+def append_event(ts: float, status: str, workspace: str, cid: str, task: str, reason: str = "") -> None:
+    line = json.dumps(
+        {
+            "ts": ts,
+            "time": fmt_local_time(ts),
+            "status": status,
+            "workspace": workspace,
+            "cid": cid[:8],
+            "task": clean_text(task, 80),
+            "reason": reason,
+        },
+        ensure_ascii=False,
+    )
+    existing = []
+    if EVENTS_FILE.exists():
+        try:
+            existing = EVENTS_FILE.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            existing = []
+    existing.append(line)
+    if len(existing) > MAX_EVENT_LINES:
+        existing = existing[-MAX_EVENT_LINES:]
+    tmp = EVENTS_FILE.with_suffix(".tmp")
+    tmp.write_text("\n".join(existing) + "\n", encoding="utf-8")
+    os.replace(tmp, EVENTS_FILE)
+
+
+def parse_rfc3339(val: str) -> float:
+    if not val:
+        return 0.0
+    try:
+        # Handle nanoseconds + trailing Z
+        s = val.rstrip("Z")
+        if "." in s:
+            head, frac = s.split(".", 1)
+            s = f"{head}.{frac[:6]}"
+        dt = datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if addr and token:
+        try:
+            ep = CACHE_DIR / "agy-ls-endpoint.json"
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = ep.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"address": addr, "token": token}), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, ep)
+        except Exception:
+            pass
+    if not addr or not token:
+        return
+    try:
+        req = urllib.request.Request(
+            f"http://{addr}/product.v1.ConversationService/ListConversations",
+            data=json.dumps({"pageSize": 20, "includeArchived": False}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": token,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return
+
+    for conv in data.get("conversations") or []:
+        cid = conv.get("id") or ""
+        if not cid or cid == skip_cid:
+            continue
+        state = conv.get("state") or {}
+        ann = conv.get("annotations") or {}
+        run_state = state.get("runState") or ""
+        upd = parse_rfc3339(state.get("updateTime") or "") or ts
+        title = clean_text(ann.get("title") or state.get("summary") or "")
+
+        entry = sessions.get(cid, {})
+        entry.setdefault("id", cid)
+        entry.setdefault("createdAt", upd)
+        if title and not entry.get("task"):
+            entry["task"] = title
+        elif title:
+            entry["title"] = title
+        entry.setdefault("workspace", "-")
+
+        if run_state == "RUN_STATE_RUNNING":
+            if entry.get("status") != "RUNNING":
+                entry["statusSince"] = upd
+            entry["status"] = "RUNNING"
+        elif run_state == "RUN_STATE_CANCELLING":
+            entry["status"] = "CANCELED"
+            entry["statusSince"] = upd
+        elif run_state == "RUN_STATE_IDLE":
+            # Only overwrite if it was previously RUNNING/BG_WAIT or never tracked
+            if entry.get("status") in (None, "", "RUNNING", "BG_WAIT"):
+                entry["status"] = "DONE"
+                entry["statusSince"] = upd
+        entry["updatedAt"] = max(entry.get("updatedAt", 0), upd)
+        sessions[cid] = entry
+
+
+def update_state(payload: dict, source: str = "antigravity") -> None:
+    event = payload.get("hookEventName") or payload.get("hook_event_name") or ""
+    cid = payload.get("conversationId") or payload.get("session_id") or payload.get("thread_id") or ""
+    if not cid or not event:
+        return
+    if source == "codex" and not str(cid).startswith("codex:"):
+        cid = f"codex:{cid}"
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    ts = now_ts()
+
+    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            data = {}
+            if STATE_FILE.exists():
+                try:
+                    data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+
+            sessions = data.get("sessions")
+            if not isinstance(sessions, dict):
+                sessions = {}
+
+            entry = sessions.get(cid, {})
+            prev_status = entry.get("status", "")
+
+            ws = short_workspace(payload)
+            ws_full = (payload.get("workspacePaths") or [payload.get("cwd") or ""])[0]
+            raw_task = (
+                payload.get("lastUserInput")
+                or payload.get("prompt")
+                or payload.get("user_prompt")
+                or payload.get("message")
+                or entry.get("task")
+                or ""
+            )
+            task = clean_text(str(raw_task))
+            model = payload.get("modelName") or payload.get("model") or entry.get("model") or ""
+            transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or ""
+
+            entry.setdefault("id", cid)
+            entry.setdefault("createdAt", ts)
+            entry["source"] = source
+            if ws != "-":
+                entry["workspace"] = ws
+            if ws_full:
+                entry["workspacePath"] = ws_full
+            if task:
+                entry["task"] = task
+            if model:
+                entry["model"] = model
+            entry["updatedAt"] = ts
+            entry["lastEvent"] = event
+
+            if event == "SessionStart":
+                if prev_status != "RUNNING":
+                    entry["status"] = "IDLE"
+                    entry["statusSince"] = ts
+
+            elif event in ("PreInvocation", "UserPromptSubmit"):
+                inv = payload.get("invocationNum", 0)
+                if prev_status != "RUNNING" or inv == 0 or event == "UserPromptSubmit":
+                    entry["status"] = "RUNNING"
+                    entry["statusSince"] = ts
+                    entry["turnStartTs"] = ts
+                    entry["unread"] = False
+                    entry["error"] = ""
+                    entry["terminationReason"] = ""
+                    if prev_status != "RUNNING":
+                        append_event(ts, "RUNNING", entry.get("workspace", ws), cid, task)
+                else:
+                    entry["status"] = "RUNNING"
+                entry["invocationNum"] = inv
+                if daily_db is not None:
+                    try:
+                        daily_db.record_ai_session(
+                            session_id=cid,
+                            workspace=entry.get("workspace", ws),
+                            transcript_path=transcript_path,
+                            title=entry.get("title") or task,
+                            add_turn=False,
+                            add_seconds=0.0,
+                            last_status="RUNNING",
+                            source=source,
+                        )
+                    except Exception:
+                        pass
+
+            elif event == "PostToolUse":
+                if prev_status == "RUNNING" and (ts - float(entry.get("updatedAt") or 0)) < 5.0:
+                    return
+                entry["status"] = "RUNNING"
+                entry.setdefault("statusSince", ts)
+
+            elif event in ("Stop", "Interrupt", "SessionEnd"):
+                reason = payload.get("terminationReason") or ("USER_CANCELED" if event == "Interrupt" else "")
+                fully_idle = payload.get("fullyIdle", True)
+                err = clean_text(str(payload.get("error") or ""), 120)
+
+                if not fully_idle:
+                    new_status = "BG_WAIT"
+                elif reason == "ERROR" or err:
+                    new_status = "ERROR"
+                elif reason == "USER_CANCELED" or event == "Interrupt":
+                    new_status = "CANCELED"
+                else:
+                    new_status = "DONE"
+
+                turn_start = entry.get("turnStartTs") or entry.get("statusSince") or ts
+                turn_elapsed = max(0.0, ts - float(turn_start))
+
+                entry["status"] = new_status
+                entry["statusSince"] = ts
+                entry["terminationReason"] = reason
+                entry["fullyIdle"] = fully_idle
+                entry["error"] = err
+                if new_status in ("DONE", "ERROR") and prev_status in ("RUNNING", "BG_WAIT"):
+                    entry["unread"] = True
+
+                if new_status != prev_status or new_status in ("DONE", "ERROR", "CANCELED"):
+                    append_event(ts, new_status, entry.get("workspace", ws), cid, task, reason or err)
+
+                if daily_db is not None and fully_idle and event == "Stop":
+                    try:
+                        daily_db.record_ai_session(
+                            session_id=cid,
+                            workspace=entry.get("workspace", ws),
+                            transcript_path=transcript_path,
+                            title=entry.get("title") or task,
+                            add_turn=True,
+                            add_seconds=turn_elapsed,
+                            last_status=new_status,
+                            source=source,
+                        )
+                    except Exception:
+                        pass
+
+                if fully_idle and event == "Stop" and (
+                    (new_status == "DONE" and turn_elapsed >= LONG_TASK_NOTIFY_SECONDS)
+                    or new_status == "ERROR"
+                ):
+                    try:
+                        ws_lbl = entry.get("workspace", ws)
+                        src_lbl = "Codex" if source == "codex" else "Antigravity"
+                        dur_m, dur_s = divmod(int(turn_elapsed), 60)
+                        dur_str = f"{dur_m}m{dur_s:02d}s" if dur_m else f"{dur_s}s"
+                        if new_status == "ERROR":
+                            n_title = f"✖ {src_lbl} 出错 [{ws_lbl}]"
+                            n_body = err or task or cid[:8]
+                            urg = "critical"
+                        else:
+                            n_title = f"✔ {src_lbl} 已完成 [{ws_lbl}] ({dur_str})"
+                            n_body = clean_text(task or entry.get("title") or cid[:8], 90)
+                            urg = "normal"
+                        if daily_db is not None:
+                            daily_db.send_desktop_notify(n_title, n_body, urgency=urg)
+                    except Exception:
+                        pass
+
+            sessions[cid] = entry
+            sync_from_ls(sessions, ts, skip_cid=cid)
+
+            # Prune very old non-running sessions
+            cutoff = ts - PRUNE_AFTER_SECONDS
+            sessions = {
+                k: v
+                for k, v in sessions.items()
+                if v.get("status") in ("RUNNING", "BG_WAIT") or v.get("updatedAt", 0) >= cutoff
+            }
+
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"updatedAt": ts, "sessions": sessions}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp, STATE_FILE)
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def sync_only() -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    ts = now_ts()
+    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            data = {}
+            if STATE_FILE.exists():
+                try:
+                    data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            sessions = data.get("sessions")
+            if not isinstance(sessions, dict):
+                sessions = {}
+            sync_from_ls(sessions, ts)
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"updatedAt": ts, "sessions": sessions}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp, STATE_FILE)
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "--sync":
+        sync_only()
+        return
+
+    source = "antigravity"
+    if "--source" in sys.argv:
+        idx = sys.argv.index("--source")
+        if idx + 1 < len(sys.argv):
+            source = sys.argv[idx + 1]
+
+    event = ""
+    try:
+        raw = sys.stdin.read()
+        if raw.strip():
+            payload = json.loads(raw)
+            event = payload.get("hookEventName") or payload.get("hook_event_name") or ""
+            update_state(payload, source=source)
+    except Exception:
+        pass
+
+    # Always emit valid JSON and never block the agent loop.
+    if source == "antigravity" and event == "Stop":
+        sys.stdout.write('{"decision": "allow"}\n')
+    else:
+        sys.stdout.write("{}\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

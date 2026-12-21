@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""SQLite task & AI-session index store + protected Markdown daily report exporter."""
+
+import os
+import re
+import sqlite3
+import subprocess
+from datetime import datetime, date, timedelta
+from pathlib import Path
+
+DATA_DIR = Path.home() / ".local" / "share" / "clawd-daily"
+DB_PATH = DATA_DIR / "tasks.db"
+CONFIG_FILE = Path.home() / ".config" / "clawd-studio" / "config.json"
+
+
+def _resolve_daily_dir() -> Path:
+    env_dir = os.environ.get("CLAWD_DAILY_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    try:
+        if CONFIG_FILE.exists():
+            import json
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if cfg.get("daily_dir"):
+                return Path(cfg["daily_dir"]).expanduser()
+    except Exception:
+        pass
+    return Path.home() / "clawd-daily"
+
+
+DAILY_DIR = _resolve_daily_dir()
+
+PLAN_REMIND_HOUR = 10
+PLAN_REMIND_MINUTE = 40
+EVENING_REVIEW_HOUR = 20
+EVENING_REVIEW_MINUTE = 0
+
+AI_START = "<!-- AI_SUMMARY_START -->"
+AI_END = "<!-- AI_SUMMARY_END -->"
+NOTES_START = "<!-- USER_NOTES_START -->"
+NOTES_END = "<!-- USER_NOTES_END -->"
+
+PRIO_ORDER = {"P0": 0, "P1": 1, "P2": 2}
+
+
+def today_str() -> str:
+    return date.today().strftime("%Y-%m-%d")
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_conn() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            priority TEXT NOT NULL DEFAULT 'P1',
+            status TEXT NOT NULL DEFAULT 'todo',
+            task_date TEXT NOT NULL,
+            due_time TEXT DEFAULT '',
+            snooze_until TEXT DEFAULT '',
+            last_nagged_at TEXT DEFAULT '',
+            pomo_count INTEGER NOT NULL DEFAULT 0,
+            is_daily INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            completed_at TEXT DEFAULT ''
+        )
+        """
+    )
+    # Safe migration for existing DBs
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "is_daily" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN is_daily INTEGER NOT NULL DEFAULT 0")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ai_sessions (
+            session_id TEXT NOT NULL,
+            work_date TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'antigravity',
+            workspace TEXT DEFAULT '',
+            transcript_path TEXT DEFAULT '',
+            title TEXT DEFAULT '',
+            turns INTEGER NOT NULL DEFAULT 0,
+            active_seconds REAL NOT NULL DEFAULT 0,
+            last_status TEXT DEFAULT '',
+            first_ts TEXT DEFAULT '',
+            last_ts TEXT DEFAULT '',
+            PRIMARY KEY (session_id, work_date)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def get_meta(key: str, default: str = "") -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+
+def set_meta(key: str, value: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        conn.commit()
+
+
+def rollover_and_reset_daily() -> None:
+    """Carry over unfinished tasks & reset daily recurring tasks each morning."""
+    today = today_str()
+    with get_conn() as conn:
+        # 1. Rollover normal unfinished tasks to today
+        conn.execute(
+            "UPDATE tasks SET task_date = ? WHERE status = 'todo' AND task_date < ?",
+            (today, today),
+        )
+        # 2. Reset daily recurring tasks that were completed/dated before today
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'todo',
+                task_date = ?,
+                completed_at = '',
+                snooze_until = '',
+                last_nagged_at = ''
+            WHERE is_daily = 1 AND task_date < ?
+            """,
+            (today, today),
+        )
+        conn.commit()
+
+
+def parse_quick_input(raw: str, default_prio: str = "P1") -> tuple:
+    text = raw.strip()
+    prio = default_prio
+    due = ""
+
+    m_prio = re.search(r"\b(P0|P1|P2)\b", text, re.IGNORECASE)
+    if m_prio:
+        prio = m_prio.group(1).upper()
+        text = (text[: m_prio.start()] + " " + text[m_prio.end() :]).strip()
+
+    m_time = re.search(r"\b(\d{1,2}[:：]\d{2})\b", text)
+    if m_time:
+        hh, mm = m_time.group(1).replace("：", ":").split(":")
+        h_i, m_i = int(hh), int(mm)
+        if 0 <= h_i <= 23 and 0 <= m_i <= 59:
+            due = f"{h_i:02d}:{m_i:02d}"
+            text = (text[: m_time.start()] + " " + text[m_time.end() :]).strip()
+
+    title = " ".join(text.split()) or raw.strip()
+    return title, prio, due
+
+
+def add_task(title: str, priority: str = "P1", due_time: str = "", is_daily: bool = False) -> int:
+    priority = priority.upper() if priority.upper() in PRIO_ORDER else "P1"
+    today = today_str()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO tasks (title, priority, status, task_date, due_time, is_daily, created_at)
+            VALUES (?, ?, 'todo', ?, ?, ?, ?)
+            """,
+            (title.strip(), priority, today, due_time.strip(), 1 if is_daily else 0, now_iso()),
+        )
+        task_id = cur.lastrowid
+        conn.commit()
+    export_daily_markdown()
+    return int(task_id)
+
+
+def list_today_tasks() -> list:
+    rollover_and_reset_daily()
+    today = today_str()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE status != 'archived'
+              AND (task_date = ?
+               OR (status = 'todo' AND task_date <= ?)
+               OR (status = 'done' AND substr(completed_at, 1, 10) = ?))
+            """,
+            (today, today, today),
+        ).fetchall()
+    items = [dict(r) for r in rows]
+    items.sort(
+        key=lambda t: (
+            1 if t["status"] == "done" else 0,
+            PRIO_ORDER.get(t["priority"], 9),
+            t["due_time"] or "99:99",
+            -t["id"],
+        )
+    )
+    return items
+
+
+def has_planned_today() -> bool:
+    today = today_str()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE substr(created_at, 1, 10) = ?",
+            (today,),
+        ).fetchone()
+        return (row["c"] if row else 0) > 0
+
+
+def toggle_task(task_id: int) -> dict:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row:
+            return {}
+        new_status = "todo" if row["status"] == "done" else "done"
+        completed_at = now_iso() if new_status == "done" else ""
+        conn.execute(
+            "UPDATE tasks SET status = ?, completed_at = ?, snooze_until = '' WHERE id = ?",
+            (new_status, completed_at, task_id),
+        )
+        conn.commit()
+        updated = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+    export_daily_markdown()
+    return updated
+
+
+def delete_task(task_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        conn.commit()
+    export_daily_markdown()
+
+
+def update_task(task_id: int, title: str, priority: str, due_time: str, is_daily: bool) -> None:
+    priority = priority.upper() if priority.upper() in PRIO_ORDER else "P1"
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE tasks
+            SET title = ?, priority = ?, due_time = ?, is_daily = ?, snooze_until = ''
+            WHERE id = ?
+            """,
+            (title.strip(), priority, due_time.strip(), 1 if is_daily else 0, task_id),
+        )
+        conn.commit()
+    export_daily_markdown()
+
+
+def snooze_task(task_id: int, minutes: int = 15) -> None:
+    until = (datetime.now() + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        conn.execute("UPDATE tasks SET snooze_until = ? WHERE id = ?", (until, task_id))
+        conn.commit()
+
+
+def increment_pomo(task_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tasks SET pomo_count = pomo_count + 1 WHERE id = ?", (task_id,))
+        conn.commit()
+    export_daily_markdown()
+
+
+def clear_completed_today() -> int:
+    today = today_str()
+    with get_conn() as conn:
+        # Don't archive recurring daily tasks — keep them so they reset tomorrow
+        cur = conn.execute(
+            """
+            UPDATE tasks SET status = 'archived'
+            WHERE status = 'done' AND is_daily = 0
+              AND (task_date = ? OR substr(completed_at, 1, 10) = ?)
+            """,
+            (today, today),
+        )
+        conn.commit()
+        return cur.rowcount
+
+
+def mark_nagged(task_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE tasks SET last_nagged_at = ? WHERE id = ?", (now_iso(), task_id))
+        conn.commit()
+
+
+def record_ai_session(
+    session_id: str,
+    workspace: str = "",
+    transcript_path: str = "",
+    title: str = "",
+    add_turn: bool = False,
+    add_seconds: float = 0.0,
+    last_status: str = "",
+    source: str = "antigravity",
+) -> None:
+    """Store only a lightweight pointer row (~150 bytes) to today's AI session."""
+    if not session_id:
+        return
+    day = today_str()
+    ts_str = now_iso()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM ai_sessions WHERE session_id = ? AND work_date = ?",
+            (session_id, day),
+        ).fetchone()
+        if row:
+            turns = row["turns"] + (1 if add_turn else 0)
+            secs = row["active_seconds"] + max(0.0, float(add_seconds))
+            ws = workspace or row["workspace"]
+            tp = transcript_path or row["transcript_path"]
+            ttl = title or row["title"]
+            st = last_status or row["last_status"]
+            conn.execute(
+                """
+                UPDATE ai_sessions
+                SET workspace = ?, transcript_path = ?, title = ?,
+                    turns = ?, active_seconds = ?, last_status = ?, last_ts = ?
+                WHERE session_id = ? AND work_date = ?
+                """,
+                (ws, tp, ttl, turns, secs, st, ts_str, session_id, day),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO ai_sessions
+                (session_id, work_date, source, workspace, transcript_path, title,
+                 turns, active_seconds, last_status, first_ts, last_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    day,
+                    source,
+                    workspace,
+                    transcript_path,
+                    title,
+                    1 if add_turn else 0,
+                    max(0.0, float(add_seconds)),
+                    last_status,
+                    ts_str,
+                    ts_str,
+                ),
+            )
+        conn.commit()
+
+
+def list_ai_sessions(target_date: str = "") -> list:
+    day = target_date or today_str()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM ai_sessions WHERE work_date = ? ORDER BY first_ts ASC",
+            (day,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def due_state(task: dict, now: datetime = None) -> str:
+    if task.get("status") != "todo":
+        return "normal"
+    due = (task.get("due_time") or "").strip()
+    if not due or ":" not in due:
+        return "normal"
+    now = now or datetime.now()
+    snooze = task.get("snooze_until") or ""
+    if snooze:
+        try:
+            if now < datetime.strptime(snooze, "%Y-%m-%d %H:%M:%S"):
+                return "normal"
+        except Exception:
+            pass
+    try:
+        hh, mm = map(int, due.split(":", 1))
+        due_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        diff = (due_dt - now).total_seconds()
+        if diff <= 0:
+            return "overdue"
+        if diff <= 15 * 60:
+            return "soon"
+    except Exception:
+        pass
+    return "normal"
+
+
+def send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None:
+    import sys
+    try:
+        if sys.platform == "darwin":
+            t_esc = title.replace("\\", "\\\\").replace('"', '\\"')
+            b_esc = body.replace("\\", "\\\\").replace('"', '\\"')
+            script = f'display notification "{b_esc}" with title "{t_esc}"'
+            subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(
+                ["notify-send", "-u", urgency, "-a", "Clawd Studio", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception:
+        pass
+
+
+def open_path(path: Path, prefer_editor: bool = False) -> None:
+    import shutil as _shutil, sys
+    try:
+        if sys.platform == "darwin":
+            if prefer_editor and _shutil.which("code"):
+                subprocess.Popen(["code", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            opener = (_shutil.which("code") if prefer_editor else None) or _shutil.which("xdg-open") or _shutil.which("code")
+            if opener:
+                subprocess.Popen([opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def check_and_fire_reminders() -> dict:
+    """Check 10:40 planning, 20:30 evening review, and deadline nagging."""
+    now = datetime.now()
+    today = today_str()
+    result = {"plan_needed": False, "nagged_ids": []}
+
+    # 1. Daily 10:40 planning reminder
+    plan_dt = now.replace(hour=PLAN_REMIND_HOUR, minute=PLAN_REMIND_MINUTE, second=0, microsecond=0)
+    if now >= plan_dt and not has_planned_today():
+        result["plan_needed"] = True
+        if get_meta("last_plan_reminded_date") != today:
+            set_meta("last_plan_reminded_date", today)
+            send_desktop_notify(
+                "☀️ Clawd 提醒：该制定今日任务啦",
+                "已经 10:40 了，花 1 分钟在 Clawd Studio 写下今天的 3 件核心任务吧！",
+                urgency="normal",
+            )
+
+    # 2. Evening 20:30 review reminder
+    rev_dt = now.replace(hour=EVENING_REVIEW_HOUR, minute=EVENING_REVIEW_MINUTE, second=0, microsecond=0)
+    if now >= rev_dt and get_meta("last_evening_reminded_date") != today:
+        set_meta("last_evening_reminded_date", today)
+        send_desktop_notify(
+            "🌙 Clawd 晚间复盘提醒 (20:30)",
+            "今日日报已同步到 每日日报目录，右键面板可一键打开复盘！",
+            urgency="normal",
+        )
+
+    # 3. Task deadline nagging (every 20m if overdue/soon and not snoozed)
+    for t in list_today_tasks():
+        ds = due_state(t, now)
+        if ds not in ("soon", "overdue"):
+            continue
+        last_nag = t.get("last_nagged_at") or ""
+        should_nag = True
+        if last_nag:
+            try:
+                last_dt = datetime.strptime(last_nag, "%Y-%m-%d %H:%M:%S")
+                if (now - last_dt).total_seconds() < 20 * 60:
+                    should_nag = False
+            except Exception:
+                pass
+        if should_nag:
+            mark_nagged(t["id"])
+            result["nagged_ids"].append(t["id"])
+            if ds == "overdue":
+                send_desktop_notify(
+                    f"⏰ Clawd 催办：任务已到点 ({t['due_time']})",
+                    f"[{t['priority']}] {t['title']}",
+                    urgency="critical",
+                )
+            else:
+                send_desktop_notify(
+                    f"🔔 Clawd 提醒：距离截止不到 15 分钟 ({t['due_time']})",
+                    f"[{t['priority']}] {t['title']}",
+                    urgency="normal",
+                )
+    return result
+
+
+def _extract_block(text: str, start_marker: str, end_marker: str) -> str:
+    s = text.find(start_marker)
+    e = text.find(end_marker)
+    if s != -1 and e != -1 and e > s:
+        return text[s + len(start_marker) : e].strip("\n")
+    return ""
+
+
+def _fmt_secs(secs: float) -> str:
+    s = max(0, int(secs))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> Path:
+    """Write/update DAILY_DIR/YYYY-MM-DD.md preserving AI & user sections."""
+    day = target_date or today_str()
+    DAILY_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = DAILY_DIR / f"{day}.md"
+
+    existing_text = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
+    existing_ai = _extract_block(existing_text, AI_START, AI_END)
+    existing_notes = _extract_block(existing_text, NOTES_START, NOTES_END)
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE task_date = ?
+               OR substr(completed_at, 1, 10) = ?
+               OR (status = 'todo' AND task_date <= ?)
+            """,
+            (day, day, day),
+        ).fetchall()
+
+    items = [dict(r) for r in rows]
+    done_items = [t for t in items if t["status"] in ("done", "archived") and (t["completed_at"] or "").startswith(day)]
+    todo_items = [t for t in items if t["status"] == "todo"]
+    done_items.sort(key=lambda t: (PRIO_ORDER.get(t["priority"], 9), t["completed_at"]))
+    todo_items.sort(key=lambda t: (PRIO_ORDER.get(t["priority"], 9), t["due_time"] or "99:99"))
+
+    ai_rows = list_ai_sessions(day)
+    total_pomo = sum(int(t.get("pomo_count") or 0) for t in done_items + todo_items)
+
+    lines = [
+        f"# {day} 每日工作记录",
+        "",
+        f"> 更新时间：{now_iso()} · 待办已完成 **{len(done_items)}** 项 · 待推进 **{len(todo_items)}** 项"
+        + (f" · AI 会话 **{len(ai_rows)}** 个" if ai_rows else "")
+        + (f" · 专注 🍅×{total_pomo}" if total_pomo else ""),
+        "",
+        "## 今日待办",
+        f"### 已完成 ({len(done_items)})",
+    ]
+    if done_items:
+        for t in done_items:
+            daily_tag = " 🔁" if t.get("is_daily") else ""
+            pomo = f" (🍅×{t['pomo_count']})" if t.get("pomo_count") else ""
+            done_hm = (t.get("completed_at") or "")[11:16]
+            ts_str = f" `{done_hm}`" if done_hm else ""
+            lines.append(f"- [x] **[{t['priority']}]**{daily_tag} {t['title']}{pomo}{ts_str}")
+    else:
+        lines.append("- （暂无）")
+
+    lines.extend(["", f"### 待推进 ({len(todo_items)})"])
+    if todo_items:
+        for t in todo_items:
+            daily_tag = " 🔁" if t.get("is_daily") else ""
+            due = f" (截止 `{t['due_time']}`)" if t.get("due_time") else ""
+            pomo = f" (🍅×{t['pomo_count']})" if t.get("pomo_count") else ""
+            lines.append(f"- [ ] **[{t['priority']}]**{daily_tag} {t['title']}{due}{pomo}")
+    else:
+        lines.append("- 🎉 今日待办已全部清空！")
+
+    # Protected AI Collaboration Summary section
+    lines.extend(["", "## 今日 AI 协作记录", AI_START])
+    if ai_summary_md is not None:
+        lines.append(ai_summary_md.strip())
+    elif existing_ai:
+        lines.append(existing_ai)
+    elif ai_rows:
+        lines.append("_（晚间 20:30 将由 Codex 自动结合今日会话逐字稿生成深度总结，当前为实时索引）_")
+        for r in ai_rows:
+            ws = r.get("workspace") or "-"
+            ttl = r.get("title") or r["session_id"][:8]
+            dur = _fmt_secs(r.get("active_seconds") or 0)
+            lines.append(f"- **[{ws}]** {ttl} · {r['turns']} 轮 · 运行 `{dur}`")
+    else:
+        lines.append("_（晚间 20:30 自动由 Codex 读取今日 Antigravity + Codex 会话并生成总结，也可随时运行 `clawd-daily-recap` 手动触发）_")
+    lines.append(AI_END)
+
+    # Protected User Notes section
+    lines.extend(["", "## 今日随记 / 复盘", NOTES_START])
+    if existing_notes:
+        lines.append(existing_notes)
+    else:
+        lines.append("<!-- 在此手写你的今日思考或明日计划，自动更新日报时不会覆盖本区域 -->")
+    lines.extend([NOTES_END, ""])
+
+    tmp = out_path.with_suffix(".md.tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, out_path)
+    return out_path

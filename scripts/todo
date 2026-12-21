@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Quick CLI for Clawd Studio Daily tasks (`todo`)."""
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+import clawd_daily_db as db  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="todo",
+        description="Clawd Studio 每日待办与催办 CLI（与桌面面板实时同步）",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_add = sub.add_parser("add", help="添加一条今日任务，如: todo add '完成接口性能优化 18:00 P0'")
+    p_add.add_argument("text", nargs="+", help="任务内容（可内嵌 P0/P1/P2 和 HH:MM 截止时间）")
+    p_add.add_argument("-p", "--prio", default="P1", choices=["P0", "P1", "P2"], help="优先级")
+    p_add.add_argument("-d", "--due", default="", help="截止时间，如 18:00")
+    p_add.add_argument("--daily", action="store_true", help="设为每日固定任务（次日自动重置）")
+
+    sub.add_parser("ls", help="查看今日待办列表")
+
+    p_done = sub.add_parser("done", help="勾选/取消完成指定 ID 的任务")
+    p_done.add_argument("id", type=int)
+
+    p_del = sub.add_parser("rm", help="删除指定 ID 的任务")
+    p_del.add_argument("id", type=int)
+
+    p_snz = sub.add_parser("snooze", help="推迟催办（默认 15 分钟）")
+    p_snz.add_argument("id", type=int)
+    p_snz.add_argument("-m", "--minutes", type=int, default=15)
+
+    sub.add_parser("report", help="刷新并查看今日日报")
+    sub.add_parser("open", help="用 VS Code 打开今日日报")
+    sub.add_parser("recap", help="立即用 Codex 总结今日 AI 协作记录并写入日报")
+
+    args = parser.parse_args()
+
+    if args.cmd == "add":
+        raw = " ".join(args.text)
+        title, prio, due = db.parse_quick_input(raw, default_prio=args.prio)
+        if args.due:
+            due = args.due
+        tid = db.add_task(title, prio, due, is_daily=args.daily)
+        due_str = f" (截止 {due})" if due else ""
+        daily_str = " [🔁每日]" if args.daily else ""
+        print(f"✔ 已添加 #{tid} [{prio}]{daily_str} {title}{due_str}")
+        return
+
+    if args.cmd == "done":
+        t = db.toggle_task(args.id)
+        if not t:
+            print(f"未找到任务 #{args.id}")
+            return
+        st = "✔ 已完成" if t["status"] == "done" else "○ 已恢复待办"
+        print(f"{st} #{t['id']} {t['title']}")
+        return
+
+    if args.cmd == "rm":
+        db.delete_task(args.id)
+        print(f"已删除 #{args.id}")
+        return
+
+    if args.cmd == "snooze":
+        db.snooze_task(args.id, args.minutes)
+        print(f"已将 #{args.id} 的催办推迟 {args.minutes} 分钟")
+        return
+
+    if args.cmd == "report":
+        path = db.export_daily_markdown()
+        print(f"日报已更新: {path}")
+        print(path.read_text(encoding="utf-8"))
+        return
+
+    if args.cmd == "open":
+        path = db.export_daily_markdown()
+        db.open_path(path, prefer_editor=True)
+        print(f"已打开: {path}")
+        return
+
+    if args.cmd == "recap":
+        recap_bin = Path.home() / ".local" / "bin" / "clawd-daily-recap"
+        subprocess.run([str(recap_bin)], check=False)
+        return
+
+    items = db.list_today_tasks()
+    if not items:
+        print("今天还没有待办，运行: todo add '任务内容 18:00 P0'")
+        return
+    for t in items:
+        mark = "✔" if t["status"] == "done" else "○"
+        daily = " 🔁" if t.get("is_daily") else ""
+        due = f"  ⏰{t['due_time']}" if t.get("due_time") else ""
+        pomo = f"  🍅×{t['pomo_count']}" if t.get("pomo_count") else ""
+        print(f"  {mark} #{t['id']:<3} [{t['priority']}]{daily} {t['title']}{due}{pomo}")
+
+
+if __name__ == "__main__":
+    main()

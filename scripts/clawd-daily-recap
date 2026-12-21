@@ -1,0 +1,1137 @@
+#!/usr/bin/env python3
+"""Deep daily work summarizer via `codex exec --ephemeral -c model_reasoning_effort="ultra"`.
+
+Generates BOTH:
+1. ~/clawd-daily/YYYY-MM-DD.md   (structured Markdown, preserving USER_NOTES)
+2. ~/clawd-daily/YYYY-MM-DD.html (Clawd Studio visual dashboard with KPIs,
+   timeline, If-Then engineering heuristics, cross-project SVG connection map, and Spark Questions)
+"""
+
+import argparse
+import html
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, date, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+import clawd_daily_db as db  # noqa: E402
+
+AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
+def find_codex_bin() -> str:
+    found = shutil.which("codex")
+    if found:
+        return found
+    for cand in (
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        "/usr/local/node/bin/codex",
+        str(Path.home() / ".npm-global/bin/codex"),
+    ):
+        if Path(cand).exists():
+            return cand
+    return "codex"
+
+
+CODEX_BIN = find_codex_bin()
+STATE_FILE = Path.home() / ".cache" / "agy-sessions.json"
+
+MAX_MSG_CHARS = 420
+MAX_PROMPT_CHARS = 36000
+
+OUTPUT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "headline",
+        "highlights",
+        "knowledge_delta",
+        "outputs",
+        "pitfalls",
+        "next_steps",
+        "connections",
+        "counter_intuitive",
+        "spark_questions",
+    ],
+    "properties": {
+        "headline": {"type": "string"},
+        "highlights": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["value", "label", "project"],
+                "properties": {
+                    "value": {"type": "string"},
+                    "label": {"type": "string"},
+                    "project": {"type": "string"},
+                },
+            },
+        },
+        "knowledge_delta": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["topic", "insight"],
+                "properties": {
+                    "topic": {"type": "string"},
+                    "insight": {"type": "string"},
+                },
+            },
+        },
+        "outputs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["workspace", "time_range", "source", "title", "metrics", "summary", "is_mainline"],
+                "properties": {
+                    "workspace": {"type": "string"},
+                    "time_range": {"type": "string"},
+                    "source": {"type": "string"},
+                    "title": {"type": "string"},
+                    "metrics": {"type": "array", "items": {"type": "string"}},
+                    "summary": {"type": "string"},
+                    "is_mainline": {"type": "boolean"},
+                },
+            },
+        },
+        "pitfalls": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["project", "title", "symptom", "root_cause", "rule_if_then"],
+                "properties": {
+                    "project": {"type": "string"},
+                    "title": {"type": "string"},
+                    "symptom": {"type": "string"},
+                    "root_cause": {"type": "string"},
+                    "rule_if_then": {"type": "string"},
+                },
+            },
+        },
+        "next_steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["project", "task", "first_action", "priority"],
+                "properties": {
+                    "project": {"type": "string"},
+                    "task": {"type": "string"},
+                    "first_action": {"type": "string"},
+                    "priority": {"type": "string"},
+                },
+            },
+        },
+        "connections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["from_project", "to_project", "link_type", "insight"],
+                "properties": {
+                    "from_project": {"type": "string"},
+                    "to_project": {"type": "string"},
+                    "link_type": {"type": "string"},
+                    "insight": {"type": "string"},
+                },
+            },
+        },
+        "counter_intuitive": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["title", "expectation", "reality", "first_principle"],
+                "properties": {
+                    "title": {"type": "string"},
+                    "expectation": {"type": "string"},
+                    "reality": {"type": "string"},
+                    "first_principle": {"type": "string"},
+                },
+            },
+        },
+        "spark_questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["question", "why_it_matters", "related_todo"],
+                "properties": {
+                    "question": {"type": "string"},
+                    "why_it_matters": {"type": "string"},
+                    "related_todo": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+
+def parse_iso_local(ts_str: str):
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        s = ts_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$", s)
+        if m:
+            base, frac, tz = m.groups()
+            s = f"{base}.{frac[:6]}{tz}" if frac else f"{base}{tz}"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone()
+    except Exception:
+        return None
+
+
+def clean_snippet(text: str, limit: int = MAX_MSG_CHARS) -> str:
+    if not text:
+        return ""
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, re.DOTALL)
+    if m:
+        text = m.group(1)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        return text[: limit - 1] + "…"
+    return text
+
+
+def load_agy_workspace_map() -> dict:
+    out = {}
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            for cid, entry in (data.get("sessions") or {}).items():
+                out[cid] = entry.get("workspace") or entry.get("workspacePath") or ""
+        except Exception:
+            pass
+    return out
+
+
+def extract_antigravity_sessions(target_day: str) -> list:
+    ws_map = load_agy_workspace_map()
+    candidates = {}
+
+    for row in db.list_ai_sessions(target_day):
+        if row.get("source") == "antigravity":
+            cid = row["session_id"]
+            tp = row.get("transcript_path") or str(AGY_BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl")
+            candidates[cid] = {"id": cid, "workspace": row.get("workspace") or ws_map.get(cid, ""), "path": Path(tp)}
+
+    if AGY_BRAIN_DIR.exists():
+        for tp in AGY_BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"):
+            try:
+                mtime_day = datetime.fromtimestamp(tp.stat().st_mtime).strftime("%Y-%m-%d")
+                if mtime_day < target_day:
+                    continue
+                cid = tp.parents[2].name
+                if cid not in candidates:
+                    candidates[cid] = {"id": cid, "workspace": ws_map.get(cid, ""), "path": tp}
+            except Exception:
+                continue
+
+    results = []
+    for cid, meta in candidates.items():
+        tp = meta["path"]
+        if not tp.exists():
+            continue
+        events = []
+        try:
+            with tp.open("r", encoding="utf-8", errors="ignore") as fp:
+                for line in fp:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    dt = parse_iso_local(obj.get("created_at") or "")
+                    if not dt or dt.strftime("%Y-%m-%d") != target_day:
+                        continue
+                    hm = dt.strftime("%H:%M")
+                    t = obj.get("type")
+                    if t == "USER_INPUT":
+                        msg = clean_snippet(str(obj.get("content") or ""))
+                        if msg:
+                            events.append((hm, "U", msg))
+                    elif t == "PLANNER_RESPONSE" and not obj.get("tool_calls"):
+                        msg = clean_snippet(str(obj.get("content") or ""))
+                        if msg:
+                            events.append((hm, "A", msg))
+        except Exception:
+            continue
+
+        if events:
+            results.append(
+                {
+                    "tool": "Antigravity",
+                    "id": cid[:8],
+                    "workspace": meta["workspace"] or "-",
+                    "first_hm": events[0][0],
+                    "last_hm": events[-1][0],
+                    "events": events,
+                }
+            )
+    results.sort(key=lambda x: x["first_hm"])
+    return results
+
+
+def extract_codex_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                txt = item.get("text") or item.get("input_text") or item.get("output_text") or ""
+                if txt:
+                    parts.append(str(txt))
+            elif isinstance(item, str):
+                parts.append(item)
+        return " ".join(parts)
+    return ""
+
+
+def extract_codex_sessions(target_day: str) -> list:
+    if not CODEX_SESSIONS_DIR.exists():
+        return []
+    y, m, d = target_day.split("-")
+    files = set()
+    day_dir = CODEX_SESSIONS_DIR / y / m / d
+    if day_dir.exists():
+        files.update(day_dir.glob("*.jsonl"))
+    for fp in CODEX_SESSIONS_DIR.rglob("*.jsonl"):
+        try:
+            if datetime.fromtimestamp(fp.stat().st_mtime).strftime("%Y-%m-%d") == target_day:
+                files.add(fp)
+        except Exception:
+            continue
+
+    results = []
+    for fp in sorted(files):
+        cwd = ""
+        events = []
+        try:
+            with fp.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    t = obj.get("type")
+                    pay = obj.get("payload") or {}
+                    if t == "session_meta" and isinstance(pay, dict) and pay.get("cwd"):
+                        cwd = str(pay["cwd"])
+                    dt = parse_iso_local(obj.get("timestamp") or "")
+                    if not dt or dt.strftime("%Y-%m-%d") != target_day:
+                        continue
+                    hm = dt.strftime("%H:%M")
+                    if t == "event_msg" and isinstance(pay, dict):
+                        et = pay.get("type")
+                        if et == "user_message":
+                            msg = clean_snippet(str(pay.get("message") or ""))
+                            if msg:
+                                events.append((hm, "U", msg))
+                        elif et == "agent_message":
+                            msg = clean_snippet(str(pay.get("message") or ""))
+                            if msg:
+                                events.append((hm, "A", msg))
+                    elif t == "response_item" and isinstance(pay, dict) and pay.get("type") == "message":
+                        role = pay.get("role")
+                        if role in ("user", "assistant"):
+                            raw = extract_codex_text(pay.get("content"))
+                            if raw.startswith("# AGENTS.md") or raw.startswith("<environment_context>") or raw.startswith("<INSTRUCTIONS>"):
+                                continue
+                            msg = clean_snippet(raw)
+                            if msg:
+                                tag = "U" if role == "user" else "A"
+                                if not events or events[-1][2] != msg:
+                                    events.append((hm, tag, msg))
+        except Exception:
+            continue
+
+        if events:
+            ws = Path(cwd).name if cwd else "-"
+            results.append(
+                {
+                    "tool": "Codex",
+                    "id": fp.stem[-8:],
+                    "workspace": ws,
+                    "first_hm": events[0][0],
+                    "last_hm": events[-1][0],
+                    "events": events,
+                }
+            )
+    results.sort(key=lambda x: x["first_hm"])
+    return results
+
+
+def load_yesterday_next_steps(target_day: str) -> str:
+    """Read yesterday's '明日待续' section (a few hundred chars) for cross-day continuity."""
+    try:
+        from datetime import timedelta
+        dt = datetime.strptime(target_day, "%Y-%m-%d") - timedelta(days=1)
+        yday_file = db.DAILY_DIR / f"{dt.strftime('%Y-%m-%d')}.md"
+        if not yday_file.exists():
+            return ""
+        txt = yday_file.read_text(encoding="utf-8")
+        m = re.search(r"### 三、明日待续.*?\n(.*?)(?:\n### |\n<!-- |\Z)", txt, re.DOTALL)
+        if m:
+            snippet = m.group(1).strip()
+            return snippet[:900]
+    except Exception:
+        pass
+    return ""
+
+
+def build_digest_prompt(target_day: str, sessions: list, todos: list) -> str:
+    todo_lines = []
+    for t in todos:
+        mark = "已完成" if t["status"] == "done" else "待推进"
+        due = f" (截止 {t['due_time']})" if t.get("due_time") else ""
+        todo_lines.append(f"  - [{mark}][{t['priority']}] {t['title']}{due}")
+    todo_block = "\n".join(todo_lines) if todo_lines else "  - （今日暂无手动待办）"
+
+    yday_block = load_yesterday_next_steps(target_day)
+    yday_section = (
+        f"=== 昨日待续（若今日已攻克，请在产出或高光中体现『昨日阻塞 → 今日破局』）===\n{yday_block}\n\n"
+        if yday_block
+        else ""
+    )
+
+    header = (
+        f"你是一位顶尖的系统架构师与技术导师。请基于以下 {target_day} 的「今日待办」「昨日待续」与「Antigravity + Codex 会话时间线」，"
+        "生成一份严格符合 JSON Schema 的高信息密度中文复盘数据，让我既能一眼看清今天的量化成果、获得成就感，又能沉淀可复用的工程方法论、看到跨工作的深层联系并产生顿悟。\n\n"
+        "核心红线与要求：\n"
+        "1. **严格证据锚定（防幻觉）**：所有数字、文件路径、commit hash、报错信息必须严格出自下方原始时间线，**严禁推测或编造**；未给出确切数字时直接写定性进展或标注「待测」。\n"
+        "2. **信号密度原则**：把 80% 的深度思考留给核心工作/技术主线（架构设计/代码实现/性能优化/问题排查/工具链等，is_mainline=true）；非核心杂事在 outputs 中设 is_mainline=false 一句话带过，**严禁硬凑进 connections、counter_intuitive 或 knowledge_delta**。\n"
+        "3. **硬性字数与数量预算（保证可视化看板清爽高级）**：\n"
+        "   - `headline`：≤ 26 字，一句有成就感的高光总结。\n"
+        "   - `highlights`：严格 3～4 个，其中 `value` ≤ 10 字（如 `-30% 延迟`、`100% 通过`、`3 项交付`）。\n"
+        "   - `knowledge_delta`：1～2 条，点出「今天真正吃透了哪块底层认知拼图 / 补齐了什么知识盲区」。\n"
+        "   - `outputs`：同一工作区连续相关的会话主动合并，保留每项工作内部的明确量化指标写入 metrics 数组与 summary。\n"
+        "   - `pitfalls`：精选最硬核的 3～5 条（宁缺毋滥），每条必须写清 symptom、root_cause，并把 rule_if_then 写成明确的 `If ..., Then ...` 工程判断准则。\n"
+        "   - `connections`：精选 2～4 条真正有底层机制同构或方案可互借的强关联（**严禁写“都涉及性能优化/调试”这类正确的废话**），尽量串联到「今日待办」中的待攻关问题。\n"
+        "   - `counter_intuitive`：1～2 条“直觉预期 vs 实测现实 → 第一性原理”的反直觉发现。\n"
+        "   - `spark_questions`：1～2 个最尖锐、最可能带来下次认知或性能突破的延伸追问。\n\n"
+        f"{yday_section}"
+        "=== 今日待办清单（供横向关联参考）===\n"
+        f"{todo_block}\n\n"
+        "=== 今日原始会话时间线 ===\n"
+    )
+    chunks = [header]
+    total_len = len(header)
+
+    for s in sessions:
+        block_lines = [f"\n[{s['tool']} | {s['workspace']} | {s['first_hm']}-{s['last_hm']} | #{s['id']}]"]
+        evs = s["events"]
+        if len(evs) > 20:
+            evs = evs[:8] + [("...", "-", f"(省略中间 {len(evs) - 16} 条)")] + evs[-8:]
+        for hm, role, msg in evs:
+            block_lines.append(f"  {hm} {role}: {msg}")
+        block = "\n".join(block_lines) + "\n"
+        if total_len + len(block) > MAX_PROMPT_CHARS:
+            remain = MAX_PROMPT_CHARS - total_len
+            if remain > 600:
+                chunks.append(block[:remain] + "\n  ... (已达总长度上限)\n")
+            break
+        chunks.append(block)
+        total_len += len(block)
+
+    return "".join(chunks)
+
+
+def run_codex_structured_summary(prompt: str) -> dict:
+    with tempfile.NamedTemporaryFile(prefix="clawd-schema-", suffix=".json", delete=False, mode="w", encoding="utf-8") as sf:
+        json.dump(OUTPUT_SCHEMA, sf, ensure_ascii=False)
+        schema_file = Path(sf.name)
+    with tempfile.NamedTemporaryFile(prefix="clawd-recap-", suffix=".json", delete=False) as tf:
+        out_file = Path(tf.name)
+    try:
+        cmd = [
+            CODEX_BIN,
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "-s",
+            "read-only",
+            "-c",
+            'model_reasoning_effort="ultra"',
+            "--output-schema",
+            str(schema_file),
+            "-o",
+            str(out_file),
+            "-",
+        ]
+        env = os.environ.copy()
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/local/node/bin:" + env.get("PATH", "")
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=1500,
+            env=env,
+        )
+        raw = out_file.read_text(encoding="utf-8").strip() if out_file.exists() else ""
+        if not raw:
+            raw = proc.stdout.strip()
+        if proc.returncode != 0 and not raw:
+            raise RuntimeError(proc.stderr.strip()[:300] or f"codex exec exited {proc.returncode}")
+        # Strip accidental markdown fences if any
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
+        return json.loads(raw)
+    finally:
+        for p in (schema_file, out_file):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def render_markdown_from_data(data: dict) -> str:
+    lines = []
+    if data.get("headline"):
+        lines.extend([f"> ✨ **{data['headline']}**", ""])
+
+    if data.get("knowledge_delta"):
+        lines.append("### 💡 今日认知增量")
+        for kd in data["knowledge_delta"]:
+            lines.append(f"- **{kd['topic']}**：{kd['insight']}")
+        lines.append("")
+
+    lines.append("### 一、产出（明确指标与交付物）")
+    by_ws = {}
+    for o in data.get("outputs") or []:
+        by_ws.setdefault(o.get("workspace") or "-", []).append(o)
+    for ws, items in by_ws.items():
+        lines.append(f"#### {ws}")
+        for o in items:
+            metrics = " · ".join(f"`{m}`" for m in (o.get("metrics") or []))
+            m_str = f" — {metrics}" if metrics else ""
+            lines.append(f"- **{o['time_range']}** `[{o['source']}]` **{o['title']}**{m_str}")
+            lines.append(f"  - {o['summary']}")
+    lines.append("")
+
+    lines.append("### 二、踩坑与原因（If-Then 工程方法论）")
+    for p in data.get("pitfalls") or []:
+        lines.append(f"- **[{p['project']}] {p['title']}**")
+        lines.append(f"  - 表象：{p['symptom']}")
+        lines.append(f"  - 根因：{p['root_cause']}")
+        lines.append(f"  - 准则：**{p['rule_if_then']}**")
+    lines.append("")
+
+    lines.append("### 三、明日待续（下一步切入点）")
+    for n in data.get("next_steps") or []:
+        lines.append(f"- **[{n['priority']}][{n['project']}] {n['task']}** → 第一步：{n['first_action']}")
+    lines.append("")
+
+    lines.append("### 四、多工作互联与顿悟")
+    for c in data.get("connections") or []:
+        lines.append(f"- **{c['from_project']} ⇄ {c['to_project']}**（{c['link_type']}）：{c['insight']}")
+    if data.get("counter_intuitive"):
+        lines.append("")
+        lines.append("#### 反直觉洞察（第一性原理）")
+        for ci in data["counter_intuitive"]:
+            lines.append(f"- **{ci['title']}**：预期「{ci['expectation']}」 vs 实测「{ci['reality']}」 → **本质**：{ci['first_principle']}")
+    if data.get("spark_questions"):
+        lines.append("")
+        lines.append("#### 💡 值得明天深挖的追问")
+        for sq in data["spark_questions"]:
+            rel = f"（关联待办：{sq['related_todo']}）" if sq.get("related_todo") else ""
+            lines.append(f"- **{sq['question']}**{rel} — {sq['why_it_matters']}")
+
+    return "\n".join(lines).strip()
+
+
+def hm_to_minutes(hm: str) -> int:
+    try:
+        h, m = map(int, hm.split(":"))
+        return h * 60 + m
+    except Exception:
+        return 0
+
+
+def build_timeline_svg(sessions: list) -> str:
+    if not sessions:
+        return ""
+    mins = [hm_to_minutes(s["first_hm"]) for s in sessions] + [hm_to_minutes(s["last_hm"]) for s in sessions]
+    start_h = max(0, min(mins) // 60)
+    end_h = min(24, (max(mins) // 60) + 1)
+    if end_h <= start_h:
+        end_h = start_h + 1
+    span_m = (end_h - start_h) * 60
+
+    W = 860
+    left_pad = 138
+    right_pad = 24
+    bar_w = W - left_pad - right_pad
+    row_h = 28
+    top_pad = 26
+    H = top_pad + len(sessions) * row_h + 14
+
+    parts = [f'<svg viewBox="0 0 {W} {H}" class="w-full h-auto" xmlns="http://www.w3.org/2000/svg">']
+    # Hour gridlines
+    for h in range(start_h, end_h + 1):
+        x = left_pad + ((h * 60 - start_h * 60) / span_m) * bar_w
+        parts.append(f'<line x1="{x:.1f}" y1="{top_pad - 6}" x2="{x:.1f}" y2="{H - 8}" stroke="#e7dfd3" stroke-dasharray="3 3" stroke-width="1"/>')
+        parts.append(f'<text x="{x:.1f}" y="14" text-anchor="middle" fill="#8a8175" font-size="11" font-family="monospace">{h:02d}:00</text>')
+
+    for i, s in enumerate(sessions):
+        y = top_pad + i * row_h
+        m0 = hm_to_minutes(s["first_hm"])
+        m1 = max(m0 + 6, hm_to_minutes(s["last_hm"]))
+        x0 = left_pad + ((m0 - start_h * 60) / span_m) * bar_w
+        bw = max(10.0, ((m1 - m0) / span_m) * bar_w)
+        col = "#D97757" if s["tool"] == "Antigravity" else "#F59E0B"
+        ws = html.escape((s["workspace"] or "-")[:16])
+        tag = "AGY" if s["tool"] == "Antigravity" else "CDX"
+        parts.append(f'<text x="{left_pad - 10}" y="{y + 15}" text-anchor="end" fill="#4b4742" font-size="11.5" font-weight="600">{ws} · {tag}</text>')
+        parts.append(f'<rect x="{x0:.1f}" y="{y + 4}" width="{bw:.1f}" height="15" rx="7.5" fill="{col}" opacity="0.9"/>')
+        parts.append(f'<title>{html.escape(s["tool"])} | {ws} | {s["first_hm"]}-{s["last_hm"]} ({len(s["events"])} 条记录)</title>')
+
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def build_connections_svg(connections: list) -> str:
+    if not connections:
+        return ""
+    nodes = []
+    for c in connections:
+        for k in ("from_project", "to_project"):
+            v = (c.get(k) or "").strip()
+            if v and v not in nodes:
+                nodes.append(v)
+    if len(nodes) < 2:
+        return ""
+
+    W, H = 860, 230
+    cx, cy = W / 2.0, H / 2.0
+    rx, ry = 310.0, 74.0
+    coords = {}
+    for i, name in enumerate(nodes):
+        ang = -math.pi / 2 + (2 * math.pi * i) / len(nodes)
+        coords[name] = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
+
+    parts = [f'<svg viewBox="0 0 {W} {H}" class="w-full h-auto" xmlns="http://www.w3.org/2000/svg">']
+    # Edges
+    for c in connections:
+        a, b = c.get("from_project", ""), c.get("to_project", "")
+        if a in coords and b in coords:
+            x1, y1 = coords[a]
+            x2, y2 = coords[b]
+            mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            parts.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="#D97757" stroke-width="2" stroke-opacity="0.45" stroke-dasharray="5 4"/>')
+            lbl = html.escape((c.get("link_type") or "")[:14])
+            parts.append(f'<rect x="{mx - 48:.1f}" y="{my - 10:.1f}" width="96" height="20" rx="10" fill="#fff1eb" stroke="#f5c8b5"/>')
+            parts.append(f'<text x="{mx:.1f}" y="{my + 4:.1f}" text-anchor="middle" fill="#c25937" font-size="10.5" font-weight="600">{lbl}</text>')
+
+    # Nodes
+    for name, (nx, ny) in coords.items():
+        lbl = html.escape(name[:18])
+        nw = max(108, len(name) * 9 + 26)
+        parts.append(f'<rect x="{nx - nw/2:.1f}" y="{ny - 18:.1f}" width="{nw:.1f}" height="36" rx="18" fill="#ffffff" stroke="#D97757" stroke-width="1.8"/>')
+        parts.append(f'<text x="{nx:.1f}" y="{ny + 4:.1f}" text-anchor="middle" fill="#1f1e1d" font-size="12" font-weight="700">{lbl}</text>')
+
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def render_html_dashboard(day: str, data: dict, sessions: list, todos: list) -> str:
+    esc = html.escape
+    done_todos = [t for t in todos if t["status"] == "done"]
+    pend_todos = [t for t in todos if t["status"] == "todo"]
+    pct = int(round((len(done_todos) / len(todos)) * 100)) if todos else 0
+
+    highlights_html = "".join(
+        f"""
+        <div class="kpi-card">
+          <div class="kpi-val">{esc(h['value'])}</div>
+          <div class="kpi-lbl">{esc(h['label'])}</div>
+          <div class="kpi-proj">{esc(h['project'])}</div>
+        </div>
+        """
+        for h in (data.get("highlights") or [])[:4]
+    )
+
+    kd_html = "".join(
+        f'<div class="next-row"><span class="ws-chip">{esc(k["topic"])}</span><div class="next-main"><div class="next-task">{esc(k["insight"])}</div></div></div>'
+        for k in (data.get("knowledge_delta") or [])
+    )
+
+    main_outputs = [o for o in (data.get("outputs") or []) if o.get("is_mainline", True)]
+    side_outputs = [o for o in (data.get("outputs") or []) if not o.get("is_mainline", True)]
+
+    def render_output_card(o, side=False):
+        badges = "".join(f'<span class="metric-pill">{esc(m)}</span>' for m in (o.get("metrics") or []))
+        src_cls = "src-agy" if "anti" in o["source"].lower() else "src-cdx"
+        cls = "out-card side-card" if side else "out-card"
+        return f"""
+        <div class="{cls}">
+          <div class="out-head">
+            <span class="ws-chip">{esc(o['workspace'])}</span>
+            <span class="src-chip {src_cls}">{esc(o['source'])}</span>
+            <span class="time-chip">{esc(o['time_range'])}</span>
+          </div>
+          <div class="out-title">{esc(o['title'])}</div>
+          <div class="out-summary">{esc(o['summary'])}</div>
+          {f'<div class="metric-row">{badges}</div>' if badges else ''}
+        </div>
+        """
+
+    outputs_html = "".join(render_output_card(o, False) for o in main_outputs)
+    side_html = "".join(render_output_card(o, True) for o in side_outputs)
+
+    pitfalls_html = "".join(
+        f"""
+        <div class="pit-card">
+          <div class="pit-head"><span class="ws-chip">{esc(p['project'])}</span><strong>{esc(p['title'])}</strong></div>
+          <div class="pit-flow">
+            <div class="pit-step"><span class="step-tag tag-sym">表象</span><span>{esc(p['symptom'])}</span></div>
+            <div class="pit-step"><span class="step-tag tag-root">根因</span><span>{esc(p['root_cause'])}</span></div>
+            <div class="pit-rule"><span class="step-tag tag-rule">If-Then 准则</span><span>{esc(p['rule_if_then'])}</span></div>
+          </div>
+        </div>
+        """
+        for p in (data.get("pitfalls") or [])
+    )
+
+    conn_svg = build_connections_svg(data.get("connections") or [])
+    conn_cards = "".join(
+        f"""
+        <div class="conn-card">
+          <div class="conn-title">
+            <span>{esc(c['from_project'])}</span>
+            <span class="conn-arrow">⇄</span>
+            <span>{esc(c['to_project'])}</span>
+            <span class="conn-badge">{esc(c['link_type'])}</span>
+          </div>
+          <div class="conn-body">{esc(c['insight'])}</div>
+        </div>
+        """
+        for c in (data.get("connections") or [])
+    )
+
+    ci_html = "".join(
+        f"""
+        <div class="ci-card">
+          <div class="ci-title">⚡ {esc(ci['title'])}</div>
+          <div class="ci-grid">
+            <div class="ci-box ci-exp"><div class="ci-k">直觉预期</div><div>{esc(ci['expectation'])}</div></div>
+            <div class="ci-box ci-real"><div class="ci-k">实测现实</div><div>{esc(ci['reality'])}</div></div>
+          </div>
+          <div class="ci-prin"><strong>第一性原理：</strong>{esc(ci['first_principle'])}</div>
+        </div>
+        """
+        for ci in (data.get("counter_intuitive") or [])
+    )
+
+    spark_html = "".join(
+        f"""
+        <div class="spark-card">
+          <div class="spark-q">💡 {esc(sq['question'])}</div>
+          <div class="spark-why">{esc(sq['why_it_matters'])}</div>
+          {f'<div class="spark-rel">关联待办：{esc(sq["related_todo"])}</div>' if sq.get("related_todo") else ''}
+        </div>
+        """
+        for sq in (data.get("spark_questions") or [])
+    )
+
+    next_html = "".join(
+        f"""
+        <div class="next-row">
+          <span class="prio-tag prio-{esc(n['priority']).lower()}">{esc(n['priority'])}</span>
+          <span class="ws-chip">{esc(n['project'])}</span>
+          <div class="next-main">
+            <div class="next-task">{esc(n['task'])}</div>
+            <div class="next-act">下一步：{esc(n['first_action'])}</div>
+          </div>
+        </div>
+        """
+        for n in (data.get("next_steps") or [])
+    )
+
+    todo_html = "".join(
+        f'<div class="todo-item {"todo-done" if t["status"]=="done" else ""}">'
+        f'<span>{"✔" if t["status"]=="done" else "○"}</span>'
+        f'<span class="prio-tag prio-{esc(t["priority"]).lower()}">{esc(t["priority"])}</span>'
+        f'<span>{esc(t["title"])}</span></div>'
+        for t in todos
+    ) or '<div class="muted">暂无手动待办</div>'
+
+    timeline_svg = build_timeline_svg(sessions)
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{esc(day)} · Clawd Studio 每日深度复盘</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; padding: 28px 18px 56px;
+      font-family: "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #1f1e1d;
+      background:
+        radial-gradient(circle at 92% 4%, rgba(250, 204, 21, 0.16), transparent 36%),
+        radial-gradient(circle at 6% 94%, rgba(217, 119, 87, 0.12), transparent 40%),
+        #f7f4ee;
+      line-height: 1.6;
+    }}
+    .wrap {{ max-width: 1020px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }}
+    .hero {{
+      background: #faf8f4; border: 1px solid #e7dfd3; border-radius: 20px;
+      overflow: hidden; box-shadow: 0 10px 30px rgba(31, 24, 18, 0.06);
+    }}
+    .top-bar {{ height: 4px; background: linear-gradient(90deg, #d97757 0%, #f59e0b 55%, #fde047 100%); }}
+    .hero-in {{ padding: 22px 26px; }}
+    .hero-meta {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }}
+    .brand {{ font-size: 12px; font-weight: 800; letter-spacing: 0.14em; color: #c25937; text-transform: uppercase; }}
+    .date-pill {{ font-family: monospace; font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #fef3c7; color: #a16207; border: 1px solid #fde68a; font-weight: 700; }}
+    h1 {{ margin: 10px 0 6px; font-size: 22px; line-height: 1.35; color: #1f1e1d; }}
+    .sub {{ font-size: 13px; color: #7c7368; }}
+    .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-top: 18px; }}
+    .kpi-card {{
+      background: #ffffff; border: 1px solid #ecd7cc; border-radius: 14px; padding: 14px 16px;
+      box-shadow: 0 3px 10px rgba(217, 119, 87, 0.06);
+    }}
+    .kpi-val {{ font-size: 22px; font-weight: 800; color: #c25937; font-family: "Noto Mono", monospace; }}
+    .kpi-lbl {{ font-size: 13px; font-weight: 600; color: #2d2b29; margin-top: 2px; }}
+    .kpi-proj {{ font-size: 11px; color: #8a8175; font-family: monospace; margin-top: 4px; }}
+
+    .sec {{
+      background: #faf8f4; border: 1px solid #e7dfd3; border-radius: 18px;
+      padding: 20px 24px; box-shadow: 0 6px 22px rgba(31, 24, 18, 0.04);
+    }}
+    .sec-title {{ display: flex; align-items: center; justify-content: space-between; margin: 0 0 14px; font-size: 16px; font-weight: 800; color: #1f1e1d; }}
+    .sec-sub {{ font-size: 12px; font-weight: 500; color: #8a8175; }}
+
+    .out-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }}
+    .out-card {{ background: #ffffff; border: 1px solid #eae2d6; border-radius: 14px; padding: 15px 16px; display: flex; flex-direction: column; gap: 8px; }}
+    .side-card {{ background: #f4f1ea; border-style: dashed; opacity: 0.92; }}
+    .out-head {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
+    .ws-chip {{ font-family: monospace; font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: #f3efe6; color: #4b4742; }}
+    .src-chip {{ font-family: monospace; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; }}
+    .src-agy {{ background: #fff1eb; color: #c25937; }}
+    .src-cdx {{ background: #fef3c7; color: #92400e; }}
+    .time-chip {{ margin-left: auto; font-family: monospace; font-size: 11.5px; color: #8a8175; }}
+    .out-title {{ font-size: 14.5px; font-weight: 700; color: #1f1e1d; }}
+    .out-summary {{ font-size: 13px; color: #4b4742; }}
+    .metric-row {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }}
+    .metric-pill {{ font-family: monospace; font-size: 11.5px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }}
+
+    .pit-list {{ display: flex; flex-direction: column; gap: 12px; }}
+    .pit-card {{ background: #ffffff; border: 1px solid #ecd7cc; border-radius: 14px; padding: 14px 16px; }}
+    .pit-head {{ display: flex; align-items: center; gap: 8px; font-size: 14px; margin-bottom: 10px; }}
+    .pit-flow {{ display: flex; flex-direction: column; gap: 7px; font-size: 13px; }}
+    .pit-step {{ display: flex; align-items: baseline; gap: 8px; color: #4b4742; }}
+    .pit-rule {{
+      display: flex; align-items: baseline; gap: 8px; margin-top: 4px; padding: 9px 12px;
+      border-radius: 10px; background: #fff8f5; border: 1px solid #f5c8b5; color: #9a3412; font-weight: 600;
+    }}
+    .step-tag {{ font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; flex-shrink: 0; }}
+    .tag-sym {{ background: #f3f4f6; color: #4b5563; }}
+    .tag-root {{ background: #fef3c7; color: #92400e; }}
+    .tag-rule {{ background: #d97757; color: #ffffff; }}
+
+    .svg-box {{ background: #ffffff; border: 1px solid #eae2d6; border-radius: 14px; padding: 12px; margin-bottom: 14px; overflow-x: auto; }}
+    .conn-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 14px; }}
+    .conn-card {{ background: #ffffff; border: 1px solid #eae2d6; border-radius: 14px; padding: 13px 15px; }}
+    .conn-title {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; font-weight: 700; margin-bottom: 6px; }}
+    .conn-arrow {{ color: #d97757; font-weight: 800; }}
+    .conn-badge {{ margin-left: auto; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #fff1eb; color: #c25937; }}
+    .conn-body {{ font-size: 13px; color: #4b4742; }}
+
+    .ci-card {{ background: #ffffff; border: 1px solid #f3e3b8; border-radius: 14px; padding: 14px 16px; margin-bottom: 12px; }}
+    .ci-title {{ font-size: 14px; font-weight: 700; margin-bottom: 8px; }}
+    .ci-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 8px; }}
+    .ci-box {{ border-radius: 10px; padding: 9px 12px; font-size: 12.5px; }}
+    .ci-exp {{ background: #f4f1ea; color: #5c554c; }}
+    .ci-real {{ background: #fff1eb; color: #9a3412; }}
+    .ci-k {{ font-size: 11px; font-weight: 800; opacity: 0.75; margin-bottom: 2px; }}
+    .ci-prin {{ font-size: 13px; color: #1f1e1d; padding-top: 4px; }}
+
+    .spark-card {{
+      background: linear-gradient(135deg, #fffbeb 0%, #fff1eb 100%);
+      border: 1.5px solid #f59e0b; border-radius: 14px; padding: 14px 16px; margin-top: 10px;
+    }}
+    .spark-q {{ font-size: 14.5px; font-weight: 800; color: #9a3412; }}
+    .spark-why {{ font-size: 13px; color: #4b4742; margin-top: 5px; }}
+    .spark-rel {{ font-size: 12px; color: #a16207; margin-top: 6px; font-weight: 600; }}
+
+    .two-col {{ display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; }}
+    @media (max-width: 780px) {{ .two-col, .ci-grid {{ grid-template-columns: 1fr; }} }}
+    .next-row {{ display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; background: #ffffff; border: 1px solid #eae2d6; border-radius: 12px; margin-bottom: 8px; }}
+    .next-main {{ min-width: 0; flex: 1; }}
+    .next-task {{ font-size: 13.5px; font-weight: 700; }}
+    .next-act {{ font-size: 12.5px; color: #7c7368; margin-top: 2px; }}
+    .prio-tag {{ font-family: monospace; font-size: 11px; font-weight: 800; padding: 2px 6px; border-radius: 5px; flex-shrink: 0; }}
+    .prio-p0 {{ background: #fee2e2; color: #b91c1c; }}
+    .prio-p1 {{ background: #fef3c7; color: #a16207; }}
+    .prio-p2 {{ background: #f3efe6; color: #7c7368; }}
+    .prog-bar {{ height: 7px; border-radius: 999px; background: #ebe4d8; overflow: hidden; margin: 8px 0 12px; }}
+    .prog-fill {{ height: 100%; background: linear-gradient(90deg, #d97757, #f59e0b); border-radius: 999px; }}
+    .todo-item {{ display: flex; align-items: center; gap: 7px; font-size: 12.5px; padding: 6px 0; border-bottom: 1px dashed #ebe4d8; }}
+    .todo-done {{ color: #9c9488; text-decoration: line-through; }}
+    .muted {{ font-size: 12.5px; color: #8a8175; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- Hero Achievement Banner -->
+    <section class="hero">
+      <div class="top-bar"></div>
+      <div class="hero-in">
+        <div class="hero-meta">
+          <span class="brand">Clawd Studio · Daily Engineering Digest</span>
+          <span class="date-pill">{esc(day)} · {len(sessions)} 个 AI 会话</span>
+        </div>
+        <h1>{esc(data.get('headline') or f'{day} 每日复盘')}</h1>
+        <div class="sub">由 Codex (ultra) 结合今日待办与 Antigravity + Codex 会话时间线自动提炼 · 生成于 {datetime.now().strftime('%H:%M:%S')}</div>
+        <div class="kpi-grid">{highlights_html}</div>
+      </div>
+    </section>
+
+    {f'<section class="sec"><div class="sec-title"><span>🌱 今日认知增量</span><span class="sec-sub">补齐的底层拼图</span></div>{kd_html}</section>' if kd_html else ''}
+
+    <!-- Visual Timeline -->
+    <section class="sec">
+      <div class="sec-title"><span>⏱ 今日并发工作时间轴</span><span class="sec-sub">珊瑚红 = Antigravity · 琥珀黄 = Codex</span></div>
+      <div class="svg-box">{timeline_svg}</div>
+    </section>
+
+    <!-- Section 1: Outputs -->
+    <section class="sec">
+      <div class="sec-title"><span>🏆 一、产出与核心指标</span><span class="sec-sub">主线技术交付优先</span></div>
+      <div class="out-grid">{outputs_html}{side_html}</div>
+    </section>
+
+    <!-- Section 2: Pitfalls & If-Then Heuristics -->
+    <section class="sec">
+      <div class="sec-title"><span>🧭 二、踩坑复盘与可复用 If-Then 方法论</span><span class="sec-sub">沉淀为长期工程判断准则</span></div>
+      <div class="pit-list">{pitfalls_html or '<div class="muted">今日无明显踩坑记录</div>'}</div>
+    </section>
+
+    <!-- Section 3: Cross-Project Connections & Insights -->
+    <section class="sec">
+      <div class="sec-title"><span>🧠 三、多工作互联 · 反直觉洞察 · 顿悟追问</span><span class="sec-sub">打破项目边界，提炼第一性原理</span></div>
+      {f'<div class="svg-box">{conn_svg}</div>' if conn_svg else ''}
+      <div class="conn-grid">{conn_cards}</div>
+      {ci_html}
+      {spark_html}
+    </section>
+
+    <!-- Section 4: Next Steps + Today's Todos -->
+    <div class="two-col">
+      <section class="sec">
+        <div class="sec-title"><span>🚀 四、明日待续与切入点</span><span class="sec-sub">明天第一步直接开干</span></div>
+        {next_html or '<div class="muted">今日主线已全部收尾</div>'}
+      </section>
+      <section class="sec">
+        <div class="sec-title"><span>📋 今日待办进度</span><span class="sec-sub">{len(done_todos)}/{len(todos)} ({pct}%)</span></div>
+        <div class="prog-bar"><div class="prog-fill" style="width: {pct}%"></div></div>
+        {todo_html}
+      </section>
+    </div>
+  </div>
+</body>
+</html>
+"""
+
+
+def notify_panel_tracker(event: str, day: str, error: str = "") -> None:
+    tracker = Path.home() / ".gemini" / "config" / "scripts" / "session-tracker.py"
+    if not tracker.exists():
+        return
+    payload = {
+        "hook_event_name": event,
+        "session_id": f"recap-{day}",
+        "cwd": str(db.DAILY_DIR),
+        "prompt": f"✨ Codex (ultra) 生成 {day} 深度复盘",
+        "error": error,
+    }
+    try:
+        subprocess.run(
+            ["python3", str(tracker), "--source", "codex"],
+            input=json.dumps(payload, ensure_ascii=False),
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+def trigger_antigravity_polish(html_path: Path, day: str, auto_open: bool = True) -> bool:
+    """Ask local Antigravity (gemini-4-neon-medium) to polish style, deepen insights,
+    search related papers/GitHub repos, and redesign the daily HTML report."""
+    import urllib.request
+
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    ep_file = Path.home() / ".cache" / "agy-ls-endpoint.json"
+    if (not addr or not token) and ep_file.exists():
+        try:
+            ep = json.loads(ep_file.read_text(encoding="utf-8"))
+            addr = addr or ep.get("address", "")
+            token = token or ep.get("token", "")
+        except Exception:
+            pass
+    if not addr or not token:
+        return False
+
+    open_hint = (
+        f"完成后在终端打开该网页展示给我（macOS 执行 `open {html_path}`，Linux 执行 `xdg-open {html_path}`）。"
+        if auto_open
+        else "完成后静默保存即可，不需要打开浏览器。"
+    )
+    polish_prompt = (
+        f"请读取刚刚由 Codex 生成的每日工作复盘网页：{html_path}\n\n"
+        "请仅基于这份网页中已有的真实工作记录、量化指标与待办内容（严格忠于事实，不删减关键数据、路径和 commit hash，不编造任何未出现的新数字），完成以下四项升级，并直接原地覆写保存该 HTML 文件：\n\n"
+        "### 1. 语言风格润色（去掉机械报告腔）\n"
+        "- 把偏生硬、模板化的表述改写得自然、凝练、有判断力，像一位资深系统工程师写给自己的高质量复盘手记。\n"
+        "- 突出关键推进的节奏感与成就感，非技术杂事保持简短克制。\n\n"
+        "### 2. 深度丰富「工程经验、知识沉淀与跨工作顿悟」\n"
+        "在保留原有内容的基础上，重点对以下三块做二次深化，让我读完有“头脑一新、豁然开朗”的感觉：\n"
+        "- **可复用的工程方法论与知识卡片**：把踩坑与实测现象进一步提炼成清晰、可迁移的底层原则（例如性能瓶颈定位、边界条件处理、架构解耦与验证闭环套路等），让人下次遇到同类问题一眼就能套用。\n"
+        "- **跨工作的深层关联（拒绝空泛废话）**：跳出单个仓库视角，找出今天多个不同工作（及待办中的学习/攻关方向）之间真正的底层机制同构、方案可互借点或隐性因果联系；如果某个项目的实验结论正好能解答另一项工作的疑问，直接点透。\n"
+        "- **反直觉洞察 & 1～2 个“顿悟级”延伸追问**：点出今天最反直觉的 trade-off 背后的第一性原理，并留下 1～2 个最值得明天思考、能带来认知或性能跃迁的尖锐问题。\n\n"
+        "### 3. 联网检索相关前沿工作（外部参考与 Radar）\n"
+        "- 针对今天 1～2 个最核心的技术主线或卡点，联网搜索 **2～4 篇/个高相关度的论文、GitHub 开源项目或高质量工程博客**（优先近期、真正可落地或效果优于当前做法的方案）。\n"
+        "- 在网页中新增一个精致的 **`🔭 外部参考与前沿 Radar`** 模块，每条包含：标题与可点击 URL、一句话核心思路、以及明确标签（`可直接复用` / `思路借鉴` / `效果更优` / `深度必读`）和对我当前项目的具体启发。\n\n"
+        "### 4. 全面升级网页视觉与可视化设计\n"
+        "- 彻底重构为一个高审美、克制、有杂志编辑感 / Apple & Linear 级质感的单文件离线 HTML（零外部 CDN 依赖，直接本地浏览器打开即完美渲染）。\n"
+        "- 视觉要求：清晰的留白与信息层级、精致的高级暖白（Clawd Studio 暖米白 + 珊瑚红 + 琥珀黄 + 墨炭字）配色体系、大号成就指标区、直观的 SVG 并发时间轴、清晰易读的「表象 → 根因 → If-Then 准则」卡片、直观的跨项目 SVG 关联图谱，以及轻量平滑的微交互/目录跳转。\n"
+        f"- {open_hint}"
+    )
+
+    body = {
+        "title": f"润色今日可视化日报 ({day})",
+        "model": "gemini-4-neon-medium",
+        "tags": ["daily-recap-polish"],
+        "prompt": [{"text": polish_prompt}],
+    }
+    try:
+        req = urllib.request.Request(
+            f"http://{addr}/product.v1.ConversationService/CreateConversation",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": token,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="使用 Codex (ultra) 生成每日深度复盘 Markdown + 可视化 HTML")
+    parser.add_argument("--date", default="", help="指定日期 YYYY-MM-DD（默认今天）")
+    parser.add_argument("--dry-run", action="store_true", help="仅打印提取的 Prompt，不调用 Codex")
+    parser.add_argument("--no-notify", action="store_true", help="完成后不弹桌面通知")
+    parser.add_argument("--skip-if-exists", action="store_true", help="若当日 HTML 日报已存在则跳过（用于定时任务防重复）")
+    parser.add_argument("--polish-only", action="store_true", help="不重跑 Codex，直接派发 Antigravity (Neon Medium) 润色已有 HTML 并检索前沿工作")
+    parser.add_argument("--open", action="store_true", help="生成/润色完成后自动用浏览器打开可视化 HTML 日报")
+    args = parser.parse_args()
+
+    day = args.date or date.today().strftime("%Y-%m-%d")
+    html_path = db.DAILY_DIR / f"{day}.html"
+
+    if args.skip_if_exists and not args.polish_only and html_path.exists() and html_path.stat().st_size > 0:
+        print(f"⏭ 已存在 {html_path}，跳过本次定时重复总结。")
+        return
+
+    if args.polish_only:
+        if not html_path.exists():
+            msg = f"未找到 {html_path}，请先运行一次 Codex 总结生成日报。"
+            print(msg)
+            if not args.no_notify:
+                db.send_desktop_notify("未找到今日 HTML 日报", msg, urgency="normal")
+            return
+        ok = trigger_antigravity_polish(html_path, day, auto_open=args.open)
+        if ok:
+            print(f"✨ 已派发 Antigravity (Neon Medium) 润色 {html_path} 并检索前沿论文/项目")
+            if not args.no_notify:
+                db.send_desktop_notify(
+                    f"🎨 已派发 Antigravity 润色 ({day})",
+                    "正在润色语言、重设计网页并联网检索相关论文/GitHub 项目…",
+                    urgency="normal",
+                )
+        else:
+            print("✖ 派发失败：未检测到活跃的 Antigravity 服务端点")
+            if not args.no_notify:
+                db.send_desktop_notify("派发 Antigravity 失败", "请确认 Antigravity 正在运行", urgency="critical")
+        return
+    agy = extract_antigravity_sessions(day)
+    cdx = extract_codex_sessions(day)
+    all_sessions = sorted(agy + cdx, key=lambda s: s["first_hm"])
+    todos = db.list_today_tasks()
+
+    if not all_sessions:
+        print(f"今日（{day}）暂未检测到 Antigravity 或 Codex 会话记录。")
+        db.export_daily_markdown(day)
+        return
+
+    prompt = build_digest_prompt(day, all_sessions, todos)
+    if args.dry_run:
+        print(f"Found {len(agy)} Antigravity + {len(cdx)} Codex sessions, {len(todos)} todos for {day} (prompt {len(prompt)} chars):")
+        print(prompt[:2500])
+        return
+
+    print(f"正在调用 Codex (ultra) 深度总结 {day} 的 {len(agy)} 个 Antigravity + {len(cdx)} 个 Codex 会话...")
+    notify_panel_tracker("UserPromptSubmit", day)
+    try:
+        data = run_codex_structured_summary(prompt)
+    except Exception as exc:
+        notify_panel_tracker("Stop", day, error=str(exc)[:120])
+        raise
+
+    md_summary = render_markdown_from_data(data)
+    md_path = db.export_daily_markdown(day, ai_summary_md=md_summary)
+
+    html_content = render_html_dashboard(day, data, all_sessions, todos)
+    html_path = db.DAILY_DIR / f"{day}.html"
+    tmp_html = html_path.with_suffix(".html.tmp")
+    tmp_html.write_text(html_content, encoding="utf-8")
+    os.replace(tmp_html, html_path)
+    notify_panel_tracker("Stop", day)
+
+    print(f"✔ Markdown 日报: {md_path}")
+    print(f"✔ 可视化 HTML 日报: {html_path}")
+
+    if not args.no_notify:
+        db.send_desktop_notify(
+            f"✨ 今日深度复盘已生成 ({day})",
+            f"{data.get('headline', '')[:70]}（可在面板右键派发 Antigravity 润色）",
+            urgency="normal",
+        )
+
+    if args.open:
+        db.open_path(html_path, prefer_editor=False)
+
+
+if __name__ == "__main__":
+    main()
