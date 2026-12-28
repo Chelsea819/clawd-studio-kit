@@ -981,30 +981,46 @@ def notify_panel_tracker(event: str, day: str, error: str = "") -> None:
         pass
 
 
-def trigger_antigravity_polish(html_path: Path, day: str, auto_open: bool = True) -> bool:
-    """Ask local Antigravity (gemini-4-neon-medium) to polish style, deepen insights,
-    search related papers/GitHub repos, and redesign the daily HTML report."""
-    import urllib.request
+def copy_to_clipboard(text: str) -> bool:
+    """Copy text to system clipboard (pbcopy on macOS, xclip/xsel/wl-copy on Linux)."""
+    cmds = (
+        [["pbcopy"]]
+        if sys.platform == "darwin"
+        else [
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["wl-copy"],
+        ]
+    )
+    env = os.environ.copy()
+    if sys.platform != "darwin" and not env.get("DISPLAY"):
+        env["DISPLAY"] = ":0"
+    for cmd in cmds:
+        if shutil.which(cmd[0]):
+            try:
+                p = subprocess.run(
+                    cmd,
+                    input=text,
+                    text=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    env=env,
+                )
+                if p.returncode == 0:
+                    return True
+            except Exception:
+                pass
+    return False
 
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    ep_file = Path.home() / ".cache" / "agy-ls-endpoint.json"
-    if (not addr or not token) and ep_file.exists():
-        try:
-            ep = json.loads(ep_file.read_text(encoding="utf-8"))
-            addr = addr or ep.get("address", "")
-            token = token or ep.get("token", "")
-        except Exception:
-            pass
-    if not addr or not token:
-        return False
 
+def build_polish_prompt(html_path: Path, auto_open: bool = True) -> str:
     open_hint = (
         f"完成后在终端打开该网页展示给我（macOS 执行 `open {html_path}`，Linux 执行 `xdg-open {html_path}`）。"
         if auto_open
         else "完成后静默保存即可，不需要打开浏览器。"
     )
-    polish_prompt = (
+    return (
         f"请读取刚刚由 Codex 生成的每日工作复盘网页：{html_path}\n\n"
         "请仅基于这份网页中已有的真实工作记录、量化指标与待办内容（严格忠于事实，不删减关键数据、路径和 commit hash，不编造任何未出现的新数字），完成以下四项升级，并直接原地覆写保存该 HTML 文件：\n\n"
         "### 1. 语言风格润色（去掉机械报告腔）\n"
@@ -1024,27 +1040,52 @@ def trigger_antigravity_polish(html_path: Path, day: str, auto_open: bool = True
         f"- {open_hint}"
     )
 
-    body = {
-        "title": f"润色今日可视化日报 ({day})",
-        "model": "gemini-4-neon-medium",
-        "tags": ["daily-recap-polish"],
-        "prompt": [{"text": polish_prompt}],
-    }
-    try:
-        req = urllib.request.Request(
-            f"http://{addr}/product.v1.ConversationService/CreateConversation",
-            data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": token,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            return 200 <= resp.status < 300
-    except Exception:
-        return False
+
+def trigger_antigravity_polish(html_path: Path, day: str, auto_open: bool = True) -> tuple:
+    """Ask local Antigravity (gemini-4-neon-medium) to polish the HTML report.
+    Falls back to copying the prompt to clipboard if the LS port changed.
+    """
+    import urllib.request
+
+    polish_prompt = build_polish_prompt(html_path, auto_open=auto_open)
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    ep_file = Path.home() / ".cache" / "agy-ls-endpoint.json"
+    if (not addr or not token) and ep_file.exists():
+        try:
+            ep = json.loads(ep_file.read_text(encoding="utf-8"))
+            addr = addr or ep.get("address", "")
+            token = token or ep.get("token", "")
+        except Exception:
+            pass
+
+    if addr and token:
+        body = {
+            "title": f"润色今日可视化日报 ({day})",
+            "model": "gemini-4-neon-medium",
+            "tags": ["daily-recap-polish"],
+            "prompt": [{"text": polish_prompt}],
+        }
+        try:
+            req = urllib.request.Request(
+                f"http://{addr}/product.v1.ConversationService/CreateConversation",
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": token,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                if 200 <= resp.status < 300:
+                    return ("dispatched", polish_prompt)
+        except Exception:
+            pass
+
+    if copy_to_clipboard(polish_prompt):
+        return ("copied", polish_prompt)
+    return ("failed", polish_prompt)
 
 
 def main() -> None:
@@ -1071,13 +1112,21 @@ def main() -> None:
             if not args.no_notify:
                 db.send_desktop_notify("未找到今日 HTML 日报", msg, urgency="normal")
             return
-        ok = trigger_antigravity_polish(html_path, day, auto_open=args.open)
-        if ok:
+        status, _ = trigger_antigravity_polish(html_path, day, auto_open=args.open)
+        if status == "dispatched":
             print(f"✨ 已派发 Antigravity (Neon Medium) 润色 {html_path} 并检索前沿论文/项目")
             if not args.no_notify:
                 db.send_desktop_notify(
                     f"🎨 已派发 Antigravity 润色 ({day})",
                     "正在润色语言、重设计网页并联网检索相关论文/GitHub 项目…",
+                    urgency="normal",
+                )
+        elif status == "copied":
+            print("📋 Antigravity 端口已变化，润色指令已复制到剪贴板，在 Antigravity 里粘贴发送即可。")
+            if not args.no_notify:
+                db.send_desktop_notify(
+                    f"📋 润色指令已复制到剪贴板 ({day})",
+                    "Antigravity 重启后端口已刷新，切到任意 Antigravity 对话框粘贴回车即可！",
                     urgency="normal",
                 )
         else:

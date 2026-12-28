@@ -45,7 +45,7 @@ def load_sessions() -> list:
         if it.get("status") in ("RUNNING", "BG_WAIT") or it.get("updatedAt", 0) >= cutoff
     ]
     items.sort(key=lambda it: (STATUS_ORDER.get(it.get("status", "IDLE"), 99), -(it.get("updatedAt", 0))))
-    return items[:10]
+    return items[:50]
 
 
 def mark_session_read(cid: str) -> None:
@@ -179,6 +179,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .btn-ghost { background: transparent; color: #7c7368; }
     .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding-top: 8px; border-top: 1px solid #eae3d7; }
     .pomo-bar { background: #fff1eb; border: 1px solid #f5c8b5; border-radius: 10px; padding: 7px 10px; display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #c25937; font-weight: 700; }
+    .scroll-list { max-height: 430px; overflow-y: auto; padding-right: 4px; }
+    .scroll-list::-webkit-scrollbar { width: 5px; }
+    .scroll-list::-webkit-scrollbar-track { background: rgba(210,198,184,0.25); border-radius: 99px; }
+    .scroll-list::-webkit-scrollbar-thumb { background: rgba(217,119,87,0.55); border-radius: 99px; }
     .muted { text-align: center; font-size: 12px; color: #8a8175; padding: 14px 0; }
   </style>
 </head>
@@ -215,7 +219,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div id="view-sessions" style="display:flex;flex-direction:column;gap:7px"></div>
+      <div id="view-sessions" class="scroll-list" style="display:flex;flex-direction:column;gap:7px"></div>
 
       <div id="view-todos" style="display:none;flex-direction:column;gap:8px">
         <div style="display:flex;justify-content:space-between;font-size:11.5px;color:#7c7368">
@@ -233,7 +237,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <input id="inp-daily" type="checkbox" /> 🔁 设为每日固定任务（次日自动重置）
           </label>
         </form>
-        <div id="todo-list" style="display:flex;flex-direction:column;gap:7px"></div>
+        <div id="todo-list" class="scroll-list" style="display:flex;flex-direction:column;gap:7px"></div>
       </div>
 
       <div class="actions">
