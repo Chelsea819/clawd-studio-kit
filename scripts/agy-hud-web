@@ -19,7 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from clawd_sessions import ACTIVE, RECENT_FINISH, TERMINAL, confirmed_finishes
 import clawd_daily_db as db  # noqa: E402
 
 CACHE_DIR = Path.home() / ".cache"
@@ -27,7 +28,27 @@ STATE_FILE = CACHE_DIR / "agy-sessions.json"
 LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
 DEFAULT_PORT = 23338
 
-STATUS_ORDER = {"RUNNING": 0, "BG_WAIT": 1, "ERROR": 2, "DONE": 3, "CANCELED": 4, "IDLE": 5}
+STATUS_ORDER = {"WAITING_FOR_INPUT": -2, "RUNNING": 0, "BG_WAIT": 1, "ERROR": 2, "DONE": 3, "CANCELED": 4, "IDLE": 5}
+
+
+def reconcile_sessions(snapshot, now):
+    # Query outside the hook lock. A new turn, read acknowledgement or clear
+    # that landed during the lookup wins over this snapshot.
+    updates = confirmed_finishes(snapshot, now)
+    if not updates:
+        return snapshot
+    with LOCK_FILE.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        current = data["sessions"]
+        unchanged = {k: v for k, v in updates.items() if current.get(k) == snapshot[k]}
+        if unchanged:
+            current.update(unchanged)
+            data["updatedAt"] = max(now, data.get("updatedAt", 0))
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, STATE_FILE)
+        return current
 
 
 def load_sessions() -> list:
@@ -39,13 +60,26 @@ def load_sessions() -> list:
     except Exception:
         return []
     now = time.time()
+    try:
+        sessions = reconcile_sessions(sessions, now)
+    except (OSError, ValueError, KeyError):
+        pass  # A read-only cache can still serve the last valid hook snapshot.
     cutoff = now - 24 * 3600
     items = [
         it for it in sessions.values()
-        if it.get("status") in ("RUNNING", "BG_WAIT") or it.get("updatedAt", 0) >= cutoff
+        if it.get("status") in ACTIVE or it.get("updatedAt", 0) >= cutoff
     ]
-    items.sort(key=lambda it: (STATUS_ORDER.get(it.get("status", "IDLE"), 99), -(it.get("updatedAt", 0))))
-    return items[:50]
+
+    # Keep active cards visible through their transition to a terminal state.
+    def recent(item):
+        return (item.get("status") in TERMINAL
+                and item.get("statusSince", 0) >= now - RECENT_FINISH)
+
+    items.sort(key=lambda it: -it.get("updatedAt", 0))
+    visible = [it for i, it in enumerate(items)
+               if i < 50 or it.get("status") in ACTIVE or recent(it)]
+    visible.sort(key=lambda it: -1 if recent(it) else STATUS_ORDER.get(it.get("status"), 99))
+    return visible
 
 
 def mark_session_read(cid: str) -> None:
@@ -77,7 +111,7 @@ def clear_finished_sessions() -> None:
             try:
                 data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
                 sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
-                kept = {k: v for k, v in sessions.items() if v.get("status") in ("RUNNING", "BG_WAIT")}
+                kept = {k: v for k, v in sessions.items() if v.get("status") in ACTIVE}
                 tmp = STATE_FILE.with_suffix(".tmp")
                 tmp.write_text(json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.replace(tmp, STATE_FILE)
@@ -304,7 +338,8 @@ async function clearDone() {
 
 function render() {
   const now = Date.now() / 1000;
-  const runCnt = state.sessions.filter(s => s.status === 'RUNNING' || s.status === 'BG_WAIT').length;
+  const active = {RUNNING: '运行中', BG_WAIT: '后台中', WAITING_FOR_INPUT: '待回复'};
+  const runCnt = state.sessions.filter(s => active[s.status]).length;
   const todoRem = state.todos.filter(t => t.status === 'todo').length;
   document.getElementById('t-sess').textContent = `会话 ${runCnt}`;
   document.getElementById('t-todo').textContent = `待办 ${todoRem}`;
@@ -315,16 +350,18 @@ function render() {
     sBox.innerHTML = '<div class="muted">暂无活跃会话 · Clawd 正在休息</div>';
   } else {
     sBox.innerHTML = state.sessions.map(s => {
-      const running = s.status === 'RUNNING' || s.status === 'BG_WAIT';
+      const running = !!active[s.status];
       const src = s.source === 'codex' ? 'Codex · ' : '';
       const ws = src + ((s.workspace || '-').split('/').pop());
       const since = s.statusSince || s.updatedAt || now;
       const tStr = running ? fmtDur(now - since) : (fmtDur(now - since) + '前');
       const cls = running ? 'card' : (s.unread ? 'card unread' : 'card done');
-      const glyph = running ? '<div class="spin"></div>' : '<div class="chk on">✓</div>';
-      const badge = running
-        ? `<span class="pill p-run">${s.status === 'BG_WAIT' ? '后台中' : '运行中'}</span>`
-        : (s.unread ? '<span class="pill p-run">✦ 未读</span>' : '<span class="p-done">回复完成</span>');
+      const glyph = s.status === 'WAITING_FOR_INPUT' ? '<div class="chk">?</div>'
+        : running ? '<div class="spin"></div>' : '<div class="chk on">✓</div>';
+      const label = active[s.status] || {ERROR: '出错', CANCELED: '已取消', IDLE: '空闲'}[s.status];
+      const badge = label || s.unread
+        ? `<span class="pill p-run">${esc(label || '')}${s.unread ? ' ✦ 未读' : ''}</span>`
+        : '<span class="p-done">回复完成</span>';
       return `<div class="${cls}" onclick="api('/api/session/focus',{id:'${esc(s.id)}',workspace:'${esc(s.workspace||'')}'})">
         ${glyph}
         <div class="main">

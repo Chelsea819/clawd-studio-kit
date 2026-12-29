@@ -2,6 +2,7 @@
 """Terminal dashboard for monitoring Antigravity sessions tracked by global hooks."""
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -10,6 +11,9 @@ import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from clawd_sessions import ACTIVE
 
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
@@ -28,6 +32,7 @@ CYAN = "\033[36m"
 WHITE = "\033[37m"
 
 STATUS_ORDER = {
+    "WAITING_FOR_INPUT": -1,
     "RUNNING": 0,
     "BG_WAIT": 1,
     "ERROR": 2,
@@ -37,6 +42,7 @@ STATUS_ORDER = {
 }
 
 STATUS_STYLE = {
+    "WAITING_FOR_INPUT": (f"{BOLD}{YELLOW}", "? REPLY   "),
     "RUNNING": (f"{BOLD}{CYAN}", "● RUNNING "),
     "BG_WAIT": (f"{BOLD}{YELLOW}", "◐ BG_WAIT "),
     "ERROR":   (f"{BOLD}{RED}", "✖ ERROR   "),
@@ -119,16 +125,18 @@ def load_events(limit: int = 8) -> list:
 def clear_finished() -> int:
     if not STATE_FILE.exists():
         return 0
-    sessions = load_sessions()
-    before = len(sessions)
-    kept = {k: v for k, v in sessions.items() if v.get("status") in ("RUNNING", "BG_WAIT")}
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    os.replace(tmp, STATE_FILE)
-    return before - len(kept)
+    with (CACHE_DIR / "agy-sessions.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sessions = load_sessions()
+        before = len(sessions)
+        kept = {k: v for k, v in sessions.items() if v.get("status") in ACTIVE}
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, STATE_FILE)
+        return before - len(kept)
 
 
 def render(show_all: bool = False, event_limit: int = 6, watch_interval: float = 0) -> str:
@@ -141,7 +149,7 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
         cutoff = now - 24 * 3600
         items = [
             it for it in items
-            if it.get("status") in ("RUNNING", "BG_WAIT") or it.get("updatedAt", 0) >= cutoff
+            if it.get("status") in ACTIVE or it.get("updatedAt", 0) >= cutoff
         ]
 
     items.sort(
@@ -151,7 +159,7 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
         )
     )
 
-    counts = {"RUNNING": 0, "BG_WAIT": 0, "DONE": 0, "ERROR": 0, "OTHER": 0}
+    counts = {"WAITING_FOR_INPUT": 0, "RUNNING": 0, "BG_WAIT": 0, "DONE": 0, "ERROR": 0, "OTHER": 0}
     for it in items:
         st = it.get("status", "IDLE")
         if st in counts:
@@ -167,6 +175,7 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
     lines.append(title)
 
     summary = (
+        f"  {BOLD}{YELLOW}? 待回复: {counts['WAITING_FOR_INPUT']}{RESET}   "
         f"  {BOLD}{CYAN}● 运行中: {counts['RUNNING']}{RESET}   "
         f"{BOLD}{YELLOW}◐ 后台等待: {counts['BG_WAIT']}{RESET}   "
         f"{BOLD}{GREEN}✔ 已完成: {counts['DONE']}{RESET}   "
@@ -202,7 +211,10 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
             ws = it.get("workspace") or "-"
             since = it.get("statusSince") or it.get("updatedAt") or now
             elapsed = fmt_duration(now - since)
-            time_col = f"跑了 {elapsed}" if st in ("RUNNING", "BG_WAIT") else f"{elapsed}前"
+            if st == "WAITING_FOR_INPUT":
+                time_col = f"等待 {elapsed}"
+            else:
+                time_col = f"跑了 {elapsed}" if st in ("RUNNING", "BG_WAIT") else f"{elapsed}前"
             task = it.get("task") or "-"
             if st == "ERROR" and it.get("error"):
                 task = f"[ERR: {it['error']}] {task}"
@@ -266,7 +278,7 @@ def main() -> None:
                 for cid, entry in cur_sessions.items():
                     st = entry.get("status")
                     prev = prev_statuses.get(cid)
-                    if prev in ("RUNNING", "BG_WAIT") and st in ("DONE", "ERROR"):
+                    if prev in ACTIVE and st in ("DONE", "ERROR"):
                         ring = True
             prev_statuses = {k: v.get("status") for k, v in cur_sessions.items()}
 
