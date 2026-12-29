@@ -63,6 +63,18 @@ class TestHudCore(unittest.TestCase):
         self.assertEqual(core.resume_command_for_session({"source": "claude", "id": "claude:u2"}), "claude --resume u2")
         self.assertEqual(core.resume_command_for_session({"source": "antigravity", "id": "u3"}), "agy --conversation u3")
 
+    def test_session_sort_key_prioritizes_waiting_and_finished(self):
+        items = [
+            {"id": "run", "status": "RUNNING", "updatedAt": 500},
+            {"id": "bg", "status": "BG_WAIT", "updatedAt": 600},
+            {"id": "done_read", "status": "DONE", "unread": False, "updatedAt": 400},
+            {"id": "done_unread", "status": "DONE", "unread": True, "updatedAt": 300},
+            {"id": "err", "status": "ERROR", "updatedAt": 200},
+            {"id": "wait", "status": "WAITING_FOR_INPUT", "updatedAt": 100},
+        ]
+        items.sort(key=core.session_sort_key)
+        self.assertEqual([x["id"] for x in items], ["wait", "done_unread", "err", "done_read", "run", "bg"])
+
     def test_transition_tracker_no_false_flash(self):
         tr = core.TransitionTracker(flash_seconds=2.0)
         # Initial load must never flash

@@ -346,6 +346,29 @@ def session_title_and_preview(session: dict) -> tuple:
     return primary, ""
 
 
+def session_sort_key(item: dict) -> tuple:
+    """Action-first session ordering: waiting -> unread done -> error -> done -> running -> bg -> idle."""
+    st = str(item.get("status") or "IDLE").upper()
+    unread = bool(item.get("unread"))
+    if st == "WAITING_FOR_INPUT":
+        rank = 0
+    elif st == "DONE" and unread:
+        rank = 1
+    elif st == "ERROR":
+        rank = 2
+    elif st == "DONE":
+        rank = 3
+    elif st == "RUNNING":
+        rank = 4
+    elif st == "BG_WAIT":
+        rank = 5
+    elif st == "CANCELED":
+        rank = 6
+    else:
+        rank = 7
+    return (rank, -float(item.get("updatedAt") or 0))
+
+
 def resume_command_for_session(session: dict) -> str:
     cid = str(session.get("id") or "")
     info = client_info(session)

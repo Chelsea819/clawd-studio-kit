@@ -161,12 +161,7 @@ def load_sessions() -> list:
 
     items.sort(key=lambda it: -(it.get("updatedAt", 0)))
     visible = [it for i, it in enumerate(items) if i < 50 or it.get("status") in ACTIVE or recent(it)]
-    visible.sort(
-        key=lambda it: (
-            STATUS_ORDER.get(it.get("status", "IDLE"), 99),
-            -(it.get("updatedAt", 0)),
-        )
-    )
+    visible.sort(key=core.session_sort_key)
     return visible
 
 
