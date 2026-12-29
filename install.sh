@@ -30,7 +30,7 @@ cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="ut
 PY
 
 # 2. Copy core scripts
-for f in clawd_daily_db.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web; do
+for f in clawd_daily_db.py clawd_sessions.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web; do
   cp "$KIT_DIR/scripts/$f" "$SCRIPTS_DST/$f"
   chmod +x "$SCRIPTS_DST/$f"
 done
@@ -116,6 +116,7 @@ cmd = f"python3 {tracker}"
 data["session-board"] = {
     "SessionStart": [{"type": "command", "command": cmd, "timeout": 5}],
     "PreInvocation": [{"type": "command", "command": cmd, "timeout": 5}],
+    "PreToolUse": [{"matcher": "ask_question", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
     "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
     "Stop": [{"type": "command", "command": cmd, "timeout": 5}],
 }
