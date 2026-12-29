@@ -23,25 +23,59 @@
 
 ---
 
-## 快速安装（Mac / Linux 通用）
+## 快速安装（Release 压缩包 / 源码）
+
+推荐直接从 [Releases 页面](https://github.com/Chelsea819/clawd-studio-kit/releases/latest) 下载对应平台的压缩包，或 `git clone` 本仓库后安装。
+
+### 1. macOS（Web HUD）
 
 ```bash
+# 从最新 Release 下载并解压（以 v1.0.0 为例）
+curl -LO https://github.com/Chelsea819/clawd-studio-kit/releases/download/v1.0.0/clawd-studio-kit-v1.0.0-macos.zip
+unzip clawd-studio-kit-v1.0.0-macos.zip && cd clawd-studio-kit
+
 chmod +x install.sh uninstall.sh
 ./install.sh
+agy-start
+```
+启动后浏览器访问 `http://127.0.0.1:23338`（如已安装 Clawd on Desk 会一并拉起）。
+
+### 2. Ubuntu / Linux（支持 Web / 暖白 GTK 悬浮窗双模式）
+
+```bash
+# 从最新 Release 下载并解压（以 v1.0.0 为例）
+curl -LO https://github.com/Chelsea819/clawd-studio-kit/releases/download/v1.0.0/clawd-studio-kit-v1.0.0-linux.tar.gz
+tar -xzf clawd-studio-kit-v1.0.0-linux.tar.gz && cd clawd-studio-kit
+chmod +x install.sh uninstall.sh
+
+# 方式 A：Web 模式（默认，跨发行版 / Wayland / SSH 远程通用）
+./install.sh
+agy-start
+
+# 方式 B：暖白 GTK 桌面悬浮窗模式（Ubuntu 22.04+ 桌面推荐，置顶贴边 + 迷你胶囊）
+CLAWD_HUD_MODE=gtk ./install.sh
+agy-start
 ```
 
-> 默认日报存放在 `~/clawd-daily/`，安装时可自定义：
+> 若 Ubuntu 最小化安装缺少 GTK3/Cairo 绑定，可先执行：
 > ```bash
-> CLAWD_DAILY_DIR="$HOME/Documents/daily" ./install.sh
+> sudo apt install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-wnck-3.0 xclip
 > ```
-> 安装后也可随时修改 `~/.config/clawd-studio/config.json`。
->
-> **Ubuntu / Linux 双面板模式（Web / 暖白 GTK 桌面悬浮窗）**：
-> - 默认使用跨平台 **Web 模式**（`http://127.0.0.1:23338`）；如需原生置顶 **暖白 GTK 悬浮窗**，安装时可指定：
->   ```bash
->   CLAWD_HUD_MODE=gtk ./install.sh
->   ```
-> - 后续 `git pull && ./install.sh` 升级会自动保留已选模式；平时也可用 `agy-start --gtk` / `agy-start --web` 随时切换（若系统未装 GTK3/Cairo 绑定则自动回退 Web 模式）。
+> （缺失时 `agy-start` 也会自动提示并安全回退到 Web 模式。）
+
+### 3. 随时切换模式与自定义日报目录
+
+- **Ubuntu / Linux 随时切换 Web / GTK 模式**（无需重装，偏好自动保存在 `~/.config/clawd-studio/config.json`）：
+  ```bash
+  agy-stop             # 建议先关闭当前运行的面板
+  agy-start --gtk      # 切换到暖白 GTK 桌面悬浮窗模式
+  agy-start --web      # 切换到 Web 模式 (http://127.0.0.1:23338)
+  ```
+- **自定义日报目录**（默认 `~/clawd-daily/`）：
+  ```bash
+  CLAWD_DAILY_DIR="$HOME/Documents/daily" ./install.sh
+  ```
+- **无痛升级**：后续下载新版压缩包或 `git pull && ./install.sh`，安装脚本会**自动保留**你已选的 `hud_mode` 与 `daily_dir`。
 
 ---
 
