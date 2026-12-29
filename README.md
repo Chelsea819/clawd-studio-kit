@@ -35,6 +35,13 @@ chmod +x install.sh uninstall.sh
 > CLAWD_DAILY_DIR="$HOME/Documents/daily" ./install.sh
 > ```
 > 安装后也可随时修改 `~/.config/clawd-studio/config.json`。
+>
+> **Ubuntu / Linux 双面板模式（Web / 暖白 GTK 桌面悬浮窗）**：
+> - 默认使用跨平台 **Web 模式**（`http://127.0.0.1:23338`）；如需原生置顶 **暖白 GTK 悬浮窗**，安装时可指定：
+>   ```bash
+>   CLAWD_HUD_MODE=gtk ./install.sh
+>   ```
+> - 后续 `git pull && ./install.sh` 升级会自动保留已选模式；平时也可用 `agy-start --gtk` / `agy-start --web` 随时切换（若系统未装 GTK3/Cairo 绑定则自动回退 Web 模式）。
 
 ---
 
