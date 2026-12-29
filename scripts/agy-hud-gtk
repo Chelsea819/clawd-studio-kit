@@ -38,6 +38,7 @@ except Exception:
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clawd_daily_db as db  # noqa: E402
+import clawd_hud_core as core  # noqa: E402
 try:
     from clawd_sessions import ACTIVE, RECENT_FINISH, TERMINAL, confirmed_finishes  # noqa: E402
 except Exception:
@@ -394,7 +395,8 @@ class ClawdStudioWindow(Gtk.Window):
         if visual is not None and screen.is_composited():
             self.set_visual(visual)
 
-        self.sessions = load_sessions()
+        self.title_enricher = core.SessionTitleEnricher()
+        self.sessions = self.title_enricher.enrich(load_sessions())
         self.todos = db.list_today_tasks()
         self.active_tab = "sessions"  # "sessions" or "todos"
         self.collapsed = False
@@ -486,10 +488,16 @@ class ClawdStudioWindow(Gtk.Window):
         th = self._measure_todo_title_height(todo.get("title") or "")
         return max(ROW_H, 8 + th + 26)
 
+    def _session_card_height(self, sess: dict) -> int:
+        _, prev = core.session_title_and_preview(sess)
+        return 74 if prev else 60
+
     def _calc_content_and_view_h(self, tab: str) -> tuple:
         if tab == "sessions":
-            n = max(1, len(self.sessions))
-            content_h = n * ROW_H + max(0, n - 1) * ROW_GAP
+            if not self.sessions:
+                content_h = ROW_H
+            else:
+                content_h = sum(self._session_card_height(s) for s in self.sessions) + max(0, len(self.sessions) - 1) * ROW_GAP
         else:
             if not self.todos:
                 content_h = ROW_H
@@ -650,7 +658,7 @@ class ClawdStudioWindow(Gtk.Window):
 
         # Reload sessions + todos every 0.8s
         if now - self.last_reload >= 0.8:
-            self.sessions = load_sessions()
+            self.sessions = self.title_enricher.enrich(load_sessions())
             self.todos = db.list_today_tasks()
             self._update_size()
             self.last_reload = now
@@ -687,6 +695,12 @@ class ClawdStudioWindow(Gtk.Window):
 
     def on_button_press(self, widget, event):
         if event.button == 3:
+            # Right-click on a session card -> session context menu
+            if not self.collapsed and self.active_tab == "sessions":
+                for card_r, sess in self.session_card_rects:
+                    if self._in_rect(event.x, event.y, card_r):
+                        self._show_session_menu(event, sess)
+                        return True
             # Right-click on a todo card -> task context menu
             if not self.collapsed and self.active_tab == "todos":
                 for card_r, _, _, todo in self.todo_row_rects:
@@ -837,7 +851,10 @@ class ClawdStudioWindow(Gtk.Window):
                 tip = f"{t.get('title', '')}\n" + " · ".join(meta_parts)
             elif target == "session_card" and 0 <= idx < len(self.session_card_rects):
                 s = self.session_card_rects[idx][1]
-                tip = f"[{s.get('workspace', '-')}] {s.get('task') or s.get('id', '')}"
+                ttl, prev = core.session_title_and_preview(s)
+                cinfo = core.client_info(s)
+                proj = core.project_short_name(s) or "-"
+                tip = f"{cinfo['label']} · {proj}\n{ttl}" + (f"\n{prev}" if prev else "")
             self.area.set_tooltip_text(tip)
             self.area.queue_draw()
         return False
@@ -850,6 +867,20 @@ class ClawdStudioWindow(Gtk.Window):
                 self.get_window().set_cursor(None)
             self.area.queue_draw()
         return False
+
+    def _show_session_menu(self, event, sess: dict):
+        menu = Gtk.Menu()
+        i_read = Gtk.MenuItem(label="✔ 标为已读")
+        i_read.connect("activate", lambda *_: (mark_session_read(sess.get("id", "")), sess.__setitem__("unread", False), self.area.queue_draw()))
+        menu.append(i_read)
+
+        cmd = core.resume_command_for_session(sess)
+        i_copy = Gtk.MenuItem(label="📋 复制恢复命令")
+        i_copy.connect("activate", lambda *_: self._show_toast("📋 已复制恢复命令" if core.copy_to_clipboard(cmd) else "复制失败"))
+        menu.append(i_copy)
+
+        menu.show_all()
+        menu.popup_at_pointer(event)
 
     def _show_todo_menu(self, event, todo: dict):
         menu = Gtk.Menu()
@@ -934,6 +965,13 @@ class ClawdStudioWindow(Gtk.Window):
         self._update_size()
         self.area.queue_draw()
 
+    def _measure_text_w(self, cr, text, font_desc) -> float:
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription(font_desc))
+        layout.set_text(text, -1)
+        w_px, _ = layout.get_pixel_size()
+        return float(w_px)
+
     def _draw_text(
         self, cr, text, x, y, font_desc, color, max_w=None, align="left", letter_spacing=0, strikethrough=False, max_lines=1
     ):
@@ -959,6 +997,7 @@ class ClawdStudioWindow(Gtk.Window):
         cr.set_source_rgba(*color)
         cr.move_to(x, y)
         PangoCairo.show_layout(cr, layout)
+        cr.new_path()
 
     def _draw_clawd_mascot(self, cr, x, y, active, scale=1.0):
         cr.save()
@@ -1385,20 +1424,19 @@ class ClawdStudioWindow(Gtk.Window):
 
         cur_y = list_top - scroll_y
         for idx, it in enumerate(self.sessions):
+            ch = self._session_card_height(it)
             cy = cur_y
-            cur_y += ROW_H + ROW_GAP
-            if cy + ROW_H < list_top or cy > list_bottom:
+            cur_y += ch + ROW_GAP
+            if cy + ch < list_top or cy > list_bottom:
                 continue
 
             st = it.get("status", "IDLE")
             since = it.get("statusSince") or it.get("updatedAt") or now
-            ws = it.get("workspace") or ""
-            ws_short = ws.split("/")[-1] if ws and ws != "-" else "session"
-            src_prefix = "Codex · " if it.get("source") == "codex" else ""
-            ws_display = f"{src_prefix}{ws_short}"
-            task = it.get("task") or (it.get("id", "")[:8])
+            cinfo = core.client_info(it)
+            proj = core.project_short_name(it)
+            ttl, prev = core.session_title_and_preview(it)
             hit_top = max(cy, list_top)
-            hit_bot = min(cy + ROW_H, list_bottom)
+            hit_bot = min(cy + ch, list_bottom)
             hit_idx = len(self.session_card_rects)
             self.session_card_rects.append(((card_x, hit_top, draw_w, max(0, hit_bot - hit_top)), it))
             is_hover = self.hover_target == "session_card" and self.hover_idx == hit_idx
@@ -1445,23 +1483,23 @@ class ClawdStudioWindow(Gtk.Window):
                 title_col = (0.122, 0.118, 0.114, 0.97) if is_unread else (0.294, 0.278, 0.259, 0.94)
 
             if st in ACTIVE or is_hover:
-                rounded_rect(cr, card_x, cy + 1.5, draw_w, ROW_H, 12)
+                rounded_rect(cr, card_x, cy + 1.5, draw_w, ch, 12)
                 cr.set_source_rgba(0.55, 0.35, 0.22, 0.07 if is_hover else 0.05)
                 cr.fill()
 
-            rounded_rect(cr, card_x, cy, draw_w, ROW_H, 12)
+            rounded_rect(cr, card_x, cy, draw_w, ch, 12)
             cr.set_source_rgba(*card_bg)
             cr.fill()
             if is_flashing:
-                rounded_rect(cr, card_x, cy, draw_w, ROW_H, 12)
+                rounded_rect(cr, card_x, cy, draw_w, ch, 12)
                 cr.set_source_rgba(0.851, 0.467, 0.341, 0.16)
                 cr.fill()
-            rounded_rect(cr, card_x + 0.5, cy + 0.5, draw_w - 1, ROW_H - 1, 12)
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, draw_w - 1, ch - 1, 12)
             cr.set_source_rgba(*card_bd)
             cr.set_line_width(1.2 if is_hover else 1.0)
             cr.stroke()
 
-            icon_cx, icon_cy = card_x + 20, cy + ROW_H / 2.0
+            icon_cx, icon_cy = card_x + 20, cy + ch / 2.0
             if st == "WAITING_FOR_INPUT":
                 cr.new_sub_path()
                 cr.arc(icon_cx, icon_cy, 7.8, 0, 2 * math.pi)
@@ -1495,24 +1533,49 @@ class ClawdStudioWindow(Gtk.Window):
                 cr.set_line_join(cairo.LINE_JOIN_ROUND)
                 cr.stroke()
 
-            self._draw_text(cr, task, card_x + 36, cy + 8, "Noto Sans CJK SC Medium 9.3", title_col, max_w=draw_w - 102)
+            # Row 1: Client badge + fixed-color project pill + status pill & timer
+            meta_x = card_x + 36
+            c_r, c_g, c_b = cinfo["rgb_light"]
+            client_font = "Noto Sans CJK SC Bold 7.8"
+            self._draw_text(cr, cinfo["label"], meta_x, cy + 8, client_font, (c_r, c_g, c_b, 0.96))
+            meta_x += self._measure_text_w(cr, cinfo["label"], client_font) + 6
+
+            if proj:
+                pr, pg, pb = core.project_color_rgb(proj, dark=False)
+                proj_font = "Noto Sans CJK SC Bold 7.4"
+                max_pw = max(40.0, (card_x + draw_w - 118) - meta_x)
+                pw_txt = min(max_pw - 10, self._measure_text_w(cr, proj, proj_font))
+                rounded_rect(cr, meta_x, cy + 6.5, pw_txt + 10, 15.5, 7.5)
+                cr.set_source_rgba(pr, pg, pb, 0.12)
+                cr.fill()
+                rounded_rect(cr, meta_x + 0.5, cy + 7.0, pw_txt + 9, 14.5, 7.0)
+                cr.set_source_rgba(pr, pg, pb, 0.30)
+                cr.set_line_width(0.75)
+                cr.stroke()
+                self._draw_text(cr, proj, meta_x + 5, cy + 7.8, proj_font, (pr, pg, pb, 1.0), max_w=pw_txt + 2)
+                meta_x += pw_txt + 16
+
+            if pill_bg is not None:
+                pw_tag = 42
+                rounded_rect(cr, card_x + draw_w - 104, cy + 6.5, pw_tag, 15.5, 5)
+                cr.set_source_rgba(*pill_bg)
+                cr.fill()
+                self._draw_text(cr, pill_txt, card_x + draw_w - 104, cy + 7.8, "Noto Sans CJK SC Medium 7.2", pill_fg, max_w=pw_tag, align="center")
+            else:
+                self._draw_text(cr, pill_txt, card_x + draw_w - 112, cy + 8, "Noto Sans CJK SC 7.4", pill_fg, max_w=50, align="right")
+
             right_txt = "跳转 ↗" if is_hover else time_txt
             right_col = (0.761, 0.349, 0.216, 1.0) if is_hover else time_col
             self._draw_text(
-                cr, right_txt, card_x + draw_w - 62, cy + 9,
-                "Noto Sans CJK SC Medium 8" if is_hover else "Noto Mono Bold 8",
-                right_col, max_w=52, align="right",
+                cr, right_txt, card_x + draw_w - 58, cy + 8,
+                "Noto Sans CJK SC Medium 7.8" if is_hover else "Noto Mono Bold 7.8",
+                right_col, max_w=48, align="right",
             )
 
-            if pill_bg is not None:
-                pw_tag = 44
-                rounded_rect(cr, card_x + 36, cy + 30, pw_tag, 17, 5)
-                cr.set_source_rgba(*pill_bg)
-                cr.fill()
-                self._draw_text(cr, pill_txt, card_x + 36, cy + 31.5, "Noto Sans CJK SC Medium 7.5", pill_fg, max_w=pw_tag, align="center")
-                self._draw_text(cr, ws_display, card_x + 36 + pw_tag + 7, cy + 32, "Noto Mono 7.5", (0.541, 0.506, 0.459, 0.90), max_w=draw_w - 104)
-            else:
-                self._draw_text(cr, f"{pill_txt} · {ws_display}", card_x + 36, cy + 31, "Noto Sans CJK SC 8", pill_fg, max_w=draw_w - 50)
+            # Row 2 (+ optional Row 3): Bold title + secondary latest request preview
+            self._draw_text(cr, ttl, card_x + 36, cy + 27, "Noto Sans CJK SC Bold 9.3", title_col, max_w=draw_w - 48)
+            if prev:
+                self._draw_text(cr, prev, card_x + 36, cy + 49, "Noto Sans CJK SC 8.0", (0.486, 0.451, 0.408, 0.92), max_w=draw_w - 48)
 
         cr.restore()
         self._draw_scrollbar(cr, card_x + card_w - 2, list_top, view_h, content_h, scroll_y)

@@ -22,6 +22,9 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clawd_sessions import ACTIVE, RECENT_FINISH, TERMINAL, confirmed_finishes
 import clawd_daily_db as db  # noqa: E402
+import clawd_hud_core as core  # noqa: E402
+
+TITLE_ENRICHER = core.SessionTitleEnricher()
 
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
@@ -480,13 +483,19 @@ function render() {
 
   // Sessions
   const sBox = document.getElementById('view-sessions');
+  const sMeta = state.sessionMeta || {};
   if (!state.sessions.length) {
     sBox.innerHTML = '<div class="muted">暂无活跃会话 · Clawd 正在休息</div>';
   } else {
     sBox.innerHTML = state.sessions.map(s => {
+      const m = sMeta[s.id] || {};
       const running = !!active[s.status];
-      const src = s.source === 'codex' ? 'Codex · ' : '';
-      const ws = src + ((s.workspace || '-').split('/').pop());
+      const client = m.clientLabel || (s.source === 'codex' ? 'Codex' : 'Antigravity');
+      const proj = m.projectName || ((s.workspace || '').split('/').pop());
+      const pCol = m.projectColor || '#4b5563';
+      const ttl = m.displayTitle || s.task || s.id.slice(0,8);
+      const prev = m.displayPreview || '';
+      const rCmd = m.resumeCommand || '';
       const since = s.statusSince || s.updatedAt || now;
       const tStr = running ? fmtDur(now - since) : (fmtDur(now - since) + '前');
       const cls = running ? 'card' : (s.unread ? 'card unread' : 'card done');
@@ -496,11 +505,18 @@ function render() {
       const badge = label || s.unread
         ? `<span class="pill p-run">${esc(label || '')}${s.unread ? ' ✦ 未读' : ''}</span>`
         : '<span class="p-done">回复完成</span>';
+      const projTag = proj && proj !== '-'
+        ? `<span class="pill" style="background:${esc(pCol)}1c;color:${esc(pCol)};border:1px solid ${esc(pCol)}44">${esc(proj)}</span>`
+        : '';
+      const copyBtn = rCmd
+        ? `<button class="btn btn-ghost" style="padding:1px 5px;margin-left:auto" title="复制恢复命令" onclick="event.stopPropagation();navigator.clipboard&&navigator.clipboard.writeText('${esc(rCmd)}').then(()=>toast('已复制恢复命令'))">📋</button>`
+        : '';
       return `<div class="${cls}" onclick="api('/api/session/focus',{id:'${esc(s.id)}',workspace:'${esc(s.workspace||'')}'})">
         ${glyph}
         <div class="main">
-          <div class="row1"><span class="title">${esc(s.task || s.id.slice(0,8))}</span><span class="time">${tStr}</span></div>
-          <div class="meta">${badge}<span>${esc(ws)}</span></div>
+          <div class="meta" style="margin-top:0;margin-bottom:2px"><strong>${esc(client)}</strong>${projTag}${badge}<span class="time" style="margin-left:auto">${tStr}</span></div>
+          <div class="row1"><span class="title">${esc(ttl)}</span></div>
+          ${prev ? `<div class="meta" style="margin-top:2px;color:#57534e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(prev)}${copyBtn}</div>` : (copyBtn ? `<div class="meta">${copyBtn}</div>` : '')}
         </div>
       </div>`;
     }).join('');
@@ -607,7 +623,21 @@ class Handler(BaseHTTPRequestHandler):
             todos = db.list_today_tasks()
             for t in todos:
                 t["due_state"] = db.due_state(t, now_dt)
-            self._send_json({"sessions": load_sessions(), "todos": todos})
+            sessions = load_sessions()
+            enriched = TITLE_ENRICHER.enrich([dict(s) for s in sessions])
+            session_meta = {
+                s["id"]: {
+                    "displayTitle": s.get("displayTitle", ""),
+                    "displayPreview": s.get("displayPreview", ""),
+                    "clientLabel": s.get("clientLabel", ""),
+                    "clientKey": s.get("clientKey", ""),
+                    "projectName": s.get("projectName", ""),
+                    "projectColor": s.get("projectColor", ""),
+                    "resumeCommand": s.get("resumeCommand", ""),
+                }
+                for s in enriched if s.get("id")
+            }
+            self._send_json({"sessions": sessions, "todos": todos, "sessionMeta": session_meta})
             return
         self.send_response(404)
         self.end_headers()
