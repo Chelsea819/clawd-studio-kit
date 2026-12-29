@@ -41,30 +41,33 @@ SIZE_MODES = {
 GTK_THEMES = {
     "warm": {
         "dark": False,
-        "bg": (0.980, 0.969, 0.949, 0.96),
-        "bg_bot": (0.965, 0.952, 0.928, 0.97),
-        "surface": (1.000, 1.000, 1.000, 0.96),
+        "bg": (0.980, 0.969, 0.949, 0.97),
+        "bg_bot": (0.969, 0.957, 0.937, 0.98),
+        "surface": (1.000, 0.992, 0.984, 0.98),
         "surface_hover": (0.996, 0.984, 0.968, 1.00),
-        "surface_done": (0.984, 0.976, 0.962, 0.85),
-        "border": (0.910, 0.886, 0.855, 1.00),
+        "surface_done": (0.984, 0.976, 0.962, 0.88),
+        "border": (0.902, 0.875, 0.835, 1.00),
         "rim": (1.000, 1.000, 1.000, 0.72),
-        "text_primary": (0.110, 0.098, 0.090, 1.00),
-        "text_secondary": (0.471, 0.443, 0.424, 1.00),
-        "text_muted": (0.659, 0.635, 0.620, 1.00),
-        "accent": (0.918, 0.345, 0.047, 1.00),
-        "accent_soft": (1.000, 0.969, 0.929, 1.00),
+        "text_primary": (0.137, 0.122, 0.106, 1.00),
+        "text_secondary": (0.400, 0.369, 0.333, 1.00),
+        "text_muted": (0.549, 0.514, 0.471, 1.00),
+        "client_text": (0.341, 0.318, 0.290, 1.00),
+        "scrollbar_track": (0.725, 0.686, 0.635, 0.22),
+        "scrollbar_thumb": (0.627, 0.580, 0.525, 0.48),
+        "accent": (0.851, 0.420, 0.263, 1.00),
+        "accent_soft": (0.992, 0.941, 0.918, 1.00),
         "green": (0.020, 0.588, 0.412, 1.00),
         "green_soft": (0.925, 0.992, 0.961, 1.00),
         "red": (0.863, 0.149, 0.149, 1.00),
         "red_soft": (0.996, 0.949, 0.949, 1.00),
-        "amber": (0.851, 0.467, 0.024, 1.00),
-        "amber_soft": (1.000, 0.984, 0.922, 1.00),
+        "amber": (0.851, 0.569, 0.149, 1.00),
+        "amber_soft": (0.988, 0.957, 0.875, 1.00),
         "blue": (0.080, 0.460, 0.880, 1.00),
         "blue_soft": (0.910, 0.955, 0.996, 0.96),
-        "seg_bg": (0.935, 0.916, 0.892, 0.92),
-        "seg_active": (1.000, 1.000, 1.000, 0.98),
-        "pill_bg": (0.980, 0.969, 0.949, 0.96),
-        "shadow": (0.110, 0.098, 0.090, 0.035),
+        "seg_bg": (0.933, 0.914, 0.878, 0.96),
+        "seg_active": (1.000, 1.000, 1.000, 1.00),
+        "pill_bg": (0.980, 0.969, 0.949, 0.97),
+        "shadow": (0.137, 0.122, 0.106, 0.032),
     },
     "dark": {
         "dark": True,
@@ -121,6 +124,17 @@ GTK_THEMES = {
         "shadow": (0.120, 0.180, 0.280, 0.045),
     },
 }
+
+# Crisp Morandi palette tailored specifically for Warm Alabaster (no muddy olive)
+PROJECT_PALETTE_WARM = [
+    (0.114, 0.431, 0.376),  # morandi teal-jade
+    (0.455, 0.290, 0.545),  # muted plum
+    (0.165, 0.475, 0.355),  # pine sage
+    (0.675, 0.345, 0.215),  # warm terracotta
+    (0.149, 0.373, 0.569),  # lake slate blue
+    (0.580, 0.265, 0.405),  # dusty rosewood
+    (0.114, 0.431, 0.376),  # morandi teal-jade (replaces muddy olive)
+]
 
 PROJECT_PALETTE_LIGHT = [
     (0.145, 0.455, 0.545),  # slate teal
@@ -276,12 +290,12 @@ def project_short_name(session: dict) -> str:
     return ws.replace("\\", "/").rstrip("/").split("/")[-1]
 
 
-def project_color_rgb(project_name: str, dark: bool = False) -> tuple:
+def project_color_rgb(project_name: str, dark: bool = False, warm: bool = False) -> tuple:
     key = (project_name or "").strip().lower()
     if not key or key in ("-", "session"):
         return (0.62, 0.66, 0.72) if dark else (0.46, 0.49, 0.54)
     digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
-    palette = PROJECT_PALETTE_DARK if dark else PROJECT_PALETTE_LIGHT
+    palette = PROJECT_PALETTE_DARK if dark else (PROJECT_PALETTE_WARM if warm else PROJECT_PALETTE_LIGHT)
     return palette[digest % len(palette)]
 
 

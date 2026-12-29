@@ -1348,13 +1348,13 @@ class ClawdStudioWindow(Gtk.Window):
 
         if self.theme_name == "warm":
             g1 = cairo.RadialGradient(x + pw * 0.92, y + 10, 6, x + pw * 0.92, y + 10, 175)
-            g1.add_color_stop_rgba(0.0, 0.980, 0.800, 0.082, 0.16)
-            g1.add_color_stop_rgba(1.0, 0.980, 0.800, 0.082, 0.0)
+            g1.add_color_stop_rgba(0.0, 0.922, 0.659, 0.502, 0.09)
+            g1.add_color_stop_rgba(1.0, 0.922, 0.659, 0.502, 0.0)
             cr.set_source(g1)
             cr.paint()
 
             g2 = cairo.RadialGradient(x + 24, y + ph - 10, 6, x + 24, y + ph - 10, 180)
-            g2.add_color_stop_rgba(0.0, 0.851, 0.467, 0.341, 0.11)
+            g2.add_color_stop_rgba(0.0, 0.851, 0.467, 0.341, 0.07)
             g2.add_color_stop_rgba(1.0, 0.851, 0.467, 0.341, 0.0)
             cr.set_source(g2)
             cr.paint()
@@ -1367,10 +1367,16 @@ class ClawdStudioWindow(Gtk.Window):
             cr.fill()
 
         top_bar = cairo.LinearGradient(x, y, x + pw, y)
-        top_bar.add_color_stop_rgb(0.0, 0.851, 0.467, 0.341)
-        top_bar.add_color_stop_rgb(0.55, 0.961, 0.620, 0.043)
-        top_bar.add_color_stop_rgb(1.0, 0.992, 0.878, 0.278)
-        cr.rectangle(x, y, pw, 3.0)
+        if self.theme_name == "warm":
+            top_bar.add_color_stop_rgb(0.0, 0.851, 0.420, 0.263)
+            top_bar.add_color_stop_rgb(0.70, 0.910, 0.643, 0.353)
+            top_bar.add_color_stop_rgb(1.0, 0.941, 0.788, 0.529)
+            cr.rectangle(x, y, pw, 2.2)
+        else:
+            top_bar.add_color_stop_rgb(0.0, 0.851, 0.467, 0.341)
+            top_bar.add_color_stop_rgb(0.55, 0.961, 0.620, 0.043)
+            top_bar.add_color_stop_rgb(1.0, 0.992, 0.878, 0.278)
+            cr.rectangle(x, y, pw, 3.0)
         cr.set_source(top_bar)
         cr.fill()
         cr.restore()
@@ -1608,14 +1614,15 @@ class ClawdStudioWindow(Gtk.Window):
     def _draw_scrollbar(self, cr, track_x, list_top, view_h, content_h, scroll_y):
         if content_h <= view_h + 1:
             return
+        th = self._theme()
         thumb_h = max(28.0, view_h * (view_h / content_h))
         ratio = scroll_y / max(1.0, content_h - view_h)
         thumb_y = list_top + ratio * (view_h - thumb_h)
         rounded_rect(cr, track_x, list_top, 4.0, view_h, 2.0)
-        cr.set_source_rgba(0.82, 0.78, 0.72, 0.30)
+        cr.set_source_rgba(*th.get("scrollbar_track", (0.82, 0.78, 0.72, 0.30)))
         cr.fill()
         rounded_rect(cr, track_x, thumb_y, 4.0, thumb_h, 2.0)
-        cr.set_source_rgba(0.851, 0.467, 0.341, 0.58)
+        cr.set_source_rgba(*th.get("scrollbar_thumb", (0.851, 0.467, 0.341, 0.58)))
         cr.fill()
 
     def _draw_sessions_body(self, cr, card_x, cy, card_w):
@@ -1830,22 +1837,27 @@ class ClawdStudioWindow(Gtk.Window):
             # Row 1: Client badge + fixed-color project pill + status pill & timer
             th = self._theme()
             is_dark = th["dark"]
+            is_warm = self.theme_name == "warm"
             meta_x = card_x + 36
-            c_r, c_g, c_b = cinfo["rgb_dark"] if is_dark else cinfo["rgb_light"]
             client_font = "Noto Sans CJK SC Bold 7.8"
-            self._draw_text(cr, cinfo["label"], meta_x, cy + 8, client_font, (c_r, c_g, c_b, 0.96))
+            if is_warm and "client_text" in th:
+                client_col = th["client_text"]
+            else:
+                c_r, c_g, c_b = cinfo["rgb_dark"] if is_dark else cinfo["rgb_light"]
+                client_col = (c_r, c_g, c_b, 0.96)
+            self._draw_text(cr, cinfo["label"], meta_x, cy + 8, client_font, client_col)
             meta_x += self._measure_text_w(cr, cinfo["label"], client_font) + 6
 
             if proj:
-                pr, pg, pb = core.project_color_rgb(proj, dark=is_dark)
+                pr, pg, pb = core.project_color_rgb(proj, dark=is_dark, warm=is_warm)
                 proj_font = "Noto Sans CJK SC Bold 7.4"
                 max_pw = max(40.0, (card_x + draw_w - 118) - meta_x)
                 pw_txt = min(max_pw - 10, self._measure_text_w(cr, proj, proj_font))
                 rounded_rect(cr, meta_x, cy + 6.5, pw_txt + 10, 15.5, 7.5)
-                cr.set_source_rgba(pr, pg, pb, 0.18 if is_dark else 0.12)
+                cr.set_source_rgba(pr, pg, pb, 0.18 if is_dark else (0.10 if is_warm else 0.12))
                 cr.fill()
                 rounded_rect(cr, meta_x + 0.5, cy + 7.0, pw_txt + 9, 14.5, 7.0)
-                cr.set_source_rgba(pr, pg, pb, 0.38 if is_dark else 0.30)
+                cr.set_source_rgba(pr, pg, pb, 0.38 if is_dark else (0.18 if is_warm else 0.30))
                 cr.set_line_width(0.75)
                 cr.stroke()
                 self._draw_text(cr, proj, meta_x + 5, cy + 7.8, proj_font, (pr, pg, pb, 1.0), max_w=pw_txt + 2)
