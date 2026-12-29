@@ -60,6 +60,8 @@ MINI_H = 44
 SHADOW_PAD = 14
 HEADER_H = 56
 PROGRESS_H = 30
+DESK_FILTER_H = 32
+CAND_H = 68
 POMO_H = 34
 PLAN_BANNER_H = 34
 ROW_H = 54
@@ -396,8 +398,12 @@ class ClawdStudioWindow(Gtk.Window):
             self.set_visual(visual)
 
         self.title_enricher = core.SessionTitleEnricher()
+        self.desk = core.DeskBridge()
+        self.desk_filter = "all"
         self.sessions = self.title_enricher.enrich(load_sessions())
         self.todos = db.list_today_tasks()
+        if self.desk.available:
+            self.desk.refresh(force=True)
         self.active_tab = "sessions"  # "sessions" or "todos"
         self.collapsed = False
         self.phase = 0.0
@@ -430,8 +436,11 @@ class ClawdStudioWindow(Gtk.Window):
         self.tab_todos_rect = (0, 0, 0, 0)
         self.toggle_btn_rect = (0, 0, 0, 0)
         self.footer_left_rect = (0, 0, 0, 0)
+        self.footer_mid_rect = (0, 0, 0, 0)
         self.footer_right_rect = (0, 0, 0, 0)
         self.pomo_stop_rect = (0, 0, 0, 0)
+        self.desk_filter_rects = []   # [(rect, filter_key)]
+        self.cand_rects = []          # [(card_rect, acc_rect, ign_rect, item_dict)]
         self.session_card_rects = []  # [(rect, session_dict)]
         self.todo_row_rects = []      # [(card_rect, check_rect, pomo_rect, todo_dict)]
 
@@ -492,6 +501,13 @@ class ClawdStudioWindow(Gtk.Window):
         _, prev = core.session_title_and_preview(sess)
         return 74 if prev else 60
 
+    def _visible_todos(self) -> list:
+        if not self.desk.available:
+            return self.todos
+        return core.filter_todos_by_desk(
+            self.todos, self.desk.meta_by_id, self.desk_filter, self.desk.data.get("date", "")
+        )
+
     def _calc_content_and_view_h(self, tab: str) -> tuple:
         if tab == "sessions":
             if not self.sessions:
@@ -499,10 +515,13 @@ class ClawdStudioWindow(Gtk.Window):
             else:
                 content_h = sum(self._session_card_height(s) for s in self.sessions) + max(0, len(self.sessions) - 1) * ROW_GAP
         else:
-            if not self.todos:
+            cands = self.desk.data.get("items", []) if self.desk.available else []
+            vis_todos = self._visible_todos()
+            heights = [CAND_H] * len(cands) + [self._todo_card_height(t) for t in vis_todos]
+            if not heights:
                 content_h = ROW_H
             else:
-                content_h = sum(self._todo_card_height(t) for t in self.todos) + max(0, len(self.todos) - 1) * ROW_GAP
+                content_h = sum(heights) + max(0, len(heights) - 1) * ROW_GAP
         view_h = min(content_h, MAX_LIST_H)
         return content_h, view_h
 
@@ -514,6 +533,8 @@ class ClawdStudioWindow(Gtk.Window):
             extra += POMO_H + 6
         if self.active_tab == "todos":
             extra += PROGRESS_H
+            if self.desk.available:
+                extra += DESK_FILTER_H
             if self.plan_needed:
                 extra += PLAN_BANNER_H + 6
         content_h, view_h = self._calc_content_and_view_h(self.active_tab)
@@ -660,6 +681,8 @@ class ClawdStudioWindow(Gtk.Window):
         if now - self.last_reload >= 0.8:
             self.sessions = self.title_enricher.enrich(load_sessions())
             self.todos = db.list_today_tasks()
+            if self.desk.available:
+                self.desk.refresh(min_interval=55.0 if self.collapsed else 12.0)
             self._update_size()
             self.last_reload = now
             reloaded = True
@@ -741,15 +764,41 @@ class ClawdStudioWindow(Gtk.Window):
                     if self.active_tab == "todos":
                         self._open_add_dialog()
                         return True
+                if self._in_rect(event.x, event.y, self.footer_mid_rect):
+                    self._show_toast(self.desk.open_local_page())
+                    return True
                 if self._in_rect(event.x, event.y, self.footer_right_rect):
                     if self.active_tab == "sessions":
                         clear_finished_sessions()
-                        self.sessions = load_sessions()
+                        self.sessions = self.title_enricher.enrich(load_sessions())
                         self._update_size()
                         self.area.queue_draw()
                     else:
                         self._open_daily_report()
                     return True
+                if self.active_tab == "todos":
+                    for rect, fkey in self.desk_filter_rects:
+                        if self._in_rect(event.x, event.y, rect):
+                            self.desk_filter = fkey
+                            self.scroll_y["todos"] = 0.0
+                            self._update_size()
+                            self.area.queue_draw()
+                            return True
+                    for card_r, acc_r, ign_r, item in self.cand_rects:
+                        if self._in_rect(event.x, event.y, acc_r):
+                            self.desk.accept(item.get("source", ""), item.get("version", ""))
+                            self.todos = db.list_today_tasks()
+                            self._update_size()
+                            self._show_toast("✔ 已加入待办")
+                            return True
+                        if self._in_rect(event.x, event.y, ign_r):
+                            self.desk.ignore(item.get("source", ""), item.get("version", ""))
+                            self._update_size()
+                            self._show_toast("已忽略该候选")
+                            return True
+                        if self._in_rect(event.x, event.y, card_r) and item.get("url"):
+                            self._show_toast(self.desk.open_source_url(item["url"]))
+                            return True
 
             self.pressing = True
             self.moved = False
@@ -815,6 +864,8 @@ class ClawdStudioWindow(Gtk.Window):
                 target = "pomo_stop"
             elif self.active_tab == "todos" and self._in_rect(event.x, event.y, self.footer_left_rect):
                 target = "footer_left"
+            elif self._in_rect(event.x, event.y, self.footer_mid_rect):
+                target = "footer_mid"
             elif self._in_rect(event.x, event.y, self.footer_right_rect):
                 target = "footer_right"
             elif self.active_tab == "sessions":
@@ -900,6 +951,17 @@ class ClawdStudioWindow(Gtk.Window):
         i_tog = Gtk.MenuItem(label="✔ 标记为已完成" if todo["status"] == "todo" else "↩ 恢复为待办")
         i_tog.connect("activate", lambda *_: self._toggle_todo_id(todo["id"]))
         menu.append(i_tog)
+
+        if self.desk.available:
+            dmeta = self.desk.meta_by_id.get(todo["id"]) or {}
+            is_f = bool(dmeta.get("following"))
+            i_fol = Gtk.MenuItem(label="☆ 取消跟进" if is_f else "⭐ 标记跟进")
+            i_fol.connect("activate", lambda *_: (self.desk.toggle_follow(todo["id"]), self._update_size(), self._show_toast("已取消跟进" if is_f else "⭐ 已加入跟进中")))
+            menu.append(i_fol)
+            if dmeta.get("url"):
+                i_url = Gtk.MenuItem(label="🔗 打开原文链接")
+                i_url.connect("activate", lambda *_, u=dmeta["url"]: self._show_toast(self.desk.open_source_url(u)))
+                menu.append(i_url)
 
         menu.append(Gtk.SeparatorMenuItem())
         i_del = Gtk.MenuItem(label="🗑 删除这条任务")
@@ -1130,6 +1192,8 @@ class ClawdStudioWindow(Gtk.Window):
         self.header_rect = (x, y, pw, HEADER_H)
         self.session_card_rects = []
         self.todo_row_rects = []
+        self.desk_filter_rects = []
+        self.cand_rects = []
 
         # Shadow
         for i in range(6, 0, -1):
@@ -1352,6 +1416,24 @@ class ClawdStudioWindow(Gtk.Window):
                 "Noto Sans CJK SC 8",
                 (0.541, 0.506, 0.459, 0.85),
             )
+
+        # Footer middle button (Desk local search & summary page)
+        if self.desk.available and self.active_tab == "todos" and not (self.toast_text and now_ts < self.toast_until):
+            mb_w = 62
+            mb_x = x + pw - 14 - 74 - 6 - mb_w
+            mb_y = fy + 9
+            self.footer_mid_rect = (mb_x, mb_y, mb_w, 23)
+            if self.hover_target == "footer_mid":
+                rounded_rect(cr, mb_x, mb_y, mb_w, 23, 8)
+                cr.set_source_rgba(0.910, 0.955, 0.996, 1.0)
+                cr.fill()
+            self._draw_text(
+                cr, "📊 台账", mb_x, mb_y + 4,
+                "Noto Sans CJK SC Medium 8", (0.080, 0.460, 0.880, 1.0),
+                max_w=mb_w, align="center",
+            )
+        else:
+            self.footer_mid_rect = (0, 0, 0, 0)
 
         # Footer right button
         rb_w = 74
@@ -1605,6 +1687,31 @@ class ClawdStudioWindow(Gtk.Window):
             cr.fill()
         cy += PROGRESS_H
 
+        # Optional Desk 4-way filter segmented bar (未完成 | 今天 | 跟进中 | 已完成)
+        if self.desk.available:
+            rounded_rect(cr, card_x, cy, card_w, 25, 8)
+            cr.set_source_rgba(0.937, 0.918, 0.878, 0.96)
+            cr.fill()
+            seg_w = (card_w - 4) / 4.0
+            for idx, (fkey, flabel) in enumerate(core.DESK_FILTERS):
+                rx = card_x + 2 + idx * seg_w
+                rect = (rx, cy + 2, seg_w, 21)
+                self.desk_filter_rects.append((rect, fkey))
+                active = self.desk_filter == fkey
+                if active:
+                    rounded_rect(cr, *rect, 6.5)
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                    cr.fill()
+                cnt = len(core.filter_todos_by_desk(self.todos, self.desk.meta_by_id, fkey, self.desk.data.get("date", "")))
+                lbl = f"{flabel} {cnt}" if cnt > 0 else flabel
+                self._draw_text(
+                    cr, lbl, rx, cy + 5.0,
+                    "Noto Sans CJK SC Bold 7.6" if active else "Noto Sans CJK SC 7.6",
+                    (0.122, 0.118, 0.114, 0.98) if active else (0.486, 0.451, 0.408, 0.92),
+                    max_w=seg_w, align="center",
+                )
+            cy += DESK_FILTER_H
+
         # 10:40 daily planning nudge banner
         if self.plan_needed:
             pulse = 0.45 + 0.35 * math.sin(self.phase * 1.4)
@@ -1621,7 +1728,9 @@ class ClawdStudioWindow(Gtk.Window):
             )
             cy += PLAN_BANNER_H + 6
 
-        if not self.todos:
+        cands = self.desk.data.get("items", []) if self.desk.available else []
+        vis_todos = self._visible_todos()
+        if not cands and not vis_todos:
             rounded_rect(cr, card_x, cy, card_w, ROW_H, 12)
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.75)
             cr.fill()
@@ -1629,8 +1738,9 @@ class ClawdStudioWindow(Gtk.Window):
             cr.set_source_rgba(0.906, 0.875, 0.827, 0.90)
             cr.set_line_width(1.0)
             cr.stroke()
+            empty_txt = "当前筛选下暂无待办" if (self.desk.available and self.todos) else "今日暂无待办 · 点「+ 添加任务」或终端敲 todo add"
             self._draw_text(
-                cr, "今日暂无待办 · 点「+ 添加任务」或终端敲 todo add",
+                cr, empty_txt,
                 card_x, cy + 18, "Noto Sans CJK SC 8.5", (0.541, 0.506, 0.459, 0.88), max_w=card_w, align="center",
             )
             return
@@ -1648,7 +1758,42 @@ class ClawdStudioWindow(Gtk.Window):
         cr.clip()
 
         cur_y = list_top - scroll_y
-        for idx, t in enumerate(self.todos):
+        # Render pending Desk inbox candidates (blue cards)
+        for item in cands:
+            cy = cur_y
+            cur_y += CAND_H + ROW_GAP
+            if cy + CAND_H < list_top or cy > list_bottom:
+                continue
+            ht, hb = max(cy, list_top), min(cy + CAND_H, list_bottom)
+            cr_rect = (card_x, ht, draw_w, max(0, hb - ht))
+            acc_r = (card_x + draw_w - 102, cy + CAND_H - 26, 46, 20)
+            ign_r = (card_x + draw_w - 50, cy + CAND_H - 26, 42, 20)
+            self.cand_rects.append((cr_rect, acc_r, ign_r, item))
+
+            rounded_rect(cr, card_x, cy, draw_w, CAND_H, 12)
+            cr.set_source_rgba(0.910, 0.955, 0.996, 0.96)
+            cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, draw_w - 1, CAND_H - 1, 12)
+            cr.set_source_rgba(0.080, 0.460, 0.880, 0.55)
+            cr.set_line_width(1.1)
+            cr.stroke()
+
+            meta_line = " · ".join(p for p in ("✉ 待确认", item.get("project"), item.get("origin"), item.get("level")) if p)
+            self._draw_text(cr, meta_line, card_x + 12, cy + 7, "Noto Sans CJK SC Bold 7.6", (0.080, 0.460, 0.880, 1.0), max_w=draw_w - 24)
+            self._draw_text(cr, item.get("title") or "", card_x + 12, cy + 24, "Noto Sans CJK SC Bold 9.0", (0.122, 0.118, 0.114, 0.98), max_w=draw_w - 24)
+            if item.get("note"):
+                self._draw_text(cr, item["note"], card_x + 12, cy + 44, "Noto Sans CJK SC 7.6", (0.415, 0.455, 0.520, 0.92), max_w=draw_w - 122)
+
+            rounded_rect(cr, *acc_r, 7)
+            cr.set_source_rgba(0.080, 0.460, 0.880, 0.95)
+            cr.fill()
+            self._draw_text(cr, "加入", acc_r[0], acc_r[1] + 2.5, "Noto Sans CJK SC Bold 7.5", (1.0, 1.0, 1.0, 0.98), max_w=46, align="center")
+            rounded_rect(cr, *ign_r, 7)
+            cr.set_source_rgba(0.880, 0.895, 0.915, 0.90)
+            cr.fill()
+            self._draw_text(cr, "忽略", ign_r[0], ign_r[1] + 2.5, "Noto Sans CJK SC 7.5", (0.42, 0.46, 0.52, 0.95), max_w=42, align="center")
+
+        for idx, t in enumerate(vis_todos):
             title_h = self._measure_todo_title_height(t.get("title") or "")
             card_h = max(ROW_H, 8 + title_h + 26)
             cy = cur_y
@@ -1749,6 +1894,16 @@ class ClawdStudioWindow(Gtk.Window):
                 sub_parts.append("已到点，冲刺一下！" if ds == "overdue" else "快到截止时间啦")
             if t.get("pomo_count"):
                 sub_parts.append(f"🍅×{t['pomo_count']}")
+            if self.desk.available:
+                dmeta = self.desk.meta_by_id.get(t["id"]) or {}
+                if dmeta.get("following"):
+                    sub_parts.append("⭐跟进中")
+                if dmeta.get("project"):
+                    sub_parts.append(f"#{dmeta['project']}")
+                if dmeta.get("origin"):
+                    sub_parts.append(dmeta["origin"])
+                if dmeta.get("url"):
+                    sub_parts.append("🔗原文")
             if sub_parts:
                 self._draw_text(
                     cr, " · ".join(sub_parts), card_x + 66, meta_y + 1,
