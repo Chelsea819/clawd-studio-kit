@@ -397,10 +397,15 @@ class ClawdStudioWindow(Gtk.Window):
         if visual is not None and screen.is_composited():
             self.set_visual(visual)
 
+        self.ui_prefs = core.load_ui_prefs()
+        self.theme_name = self.ui_prefs.get("theme", "warm")
+        self.size_mode = self.ui_prefs.get("size_mode", "compact")
         self.title_enricher = core.SessionTitleEnricher()
         self.desk = core.DeskBridge()
         self.desk_filter = "all"
+        self.transitions = core.TransitionTracker()
         self.sessions = self.title_enricher.enrich(load_sessions())
+        self.transitions.update(self.sessions)
         self.todos = db.list_today_tasks()
         if self.desk.available:
             self.desk.refresh(force=True)
@@ -465,11 +470,106 @@ class ClawdStudioWindow(Gtk.Window):
         self.add(self.area)
 
         self._update_size()
-        x, y = load_saved_pos()
-        self.move(x, y)
+        self._restore_monitor_position()
 
+        self.connect("key-press-event", self.on_key_press)
         self.connect("destroy", Gtk.main_quit)
         GLib.timeout_add(60, self.on_tick)
+
+    def _theme(self) -> dict:
+        return core.get_gtk_theme(self.theme_name)
+
+    def _panel_w(self) -> int:
+        return 468 if self.size_mode == "wide" else HUD_W
+
+    def _max_list_h(self) -> int:
+        return 520 if self.size_mode == "wide" else MAX_LIST_H
+
+    def _monitor_geom(self) -> tuple:
+        disp = Gdk.Display.get_default()
+        if disp is None:
+            return (0, 0, 1920, 1080, "default")
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        if self.get_window():
+            m2 = disp.get_monitor_at_window(self.get_window())
+            if m2 is not None:
+                mon = m2
+        g = mon.get_workarea()
+        return (g.x, g.y, g.width, g.height, f"{g.x}_{g.y}_{g.width}x{g.height}")
+
+    def _restore_monitor_position(self):
+        mx, my, mw, mh, mkey = self._monitor_geom()
+        sx, sy = core.get_monitor_position(self.ui_prefs, mkey)
+        if sx is not None and sy is not None and mx - 40 <= sx <= mx + mw - 40 and my - 20 <= sy <= my + mh - 40:
+            self.move(sx, sy)
+        else:
+            x, y = load_saved_pos()
+            self.move(x, y)
+
+    def _snap_and_save_pos(self):
+        mx, my, mw, mh, mkey = self._monitor_geom()
+        x, y = self.get_position()
+        w, h = self.get_size()
+        nx, ny = core.snap_window_position(x, y, w, h, mx, my, mw, mh, threshold=22)
+        self.move(nx, ny)
+        save_pos(nx, ny)
+        self.ui_prefs = core.set_monitor_position(self.ui_prefs, mkey, nx, ny)
+        core.save_ui_prefs(self.ui_prefs)
+
+    def _reset_to_top_center(self):
+        mx, my, mw, _, mkey = self._monitor_geom()
+        w, _ = self._calc_size()
+        nx, ny = mx + (mw - w) // 2, my + 8
+        self.move(nx, ny)
+        save_pos(nx, ny)
+        self.ui_prefs = core.set_monitor_position(self.ui_prefs, mkey, nx, ny)
+        core.save_ui_prefs(self.ui_prefs)
+
+    def _cycle_theme(self):
+        self.theme_name = core.next_theme(self.theme_name)
+        self.ui_prefs["theme"] = self.theme_name
+        core.save_ui_prefs(self.ui_prefs)
+        self._show_toast(f"🎨 主题：{core.THEME_LABELS.get(self.theme_name, self.theme_name)}")
+        self.area.queue_draw()
+
+    def _toggle_size_mode(self):
+        self.size_mode = "compact" if self.size_mode == "wide" else "wide"
+        self.ui_prefs["size_mode"] = self.size_mode
+        core.save_ui_prefs(self.ui_prefs)
+        self._update_size()
+        self._show_toast(f"↔ 面板尺寸：{core.SIZE_MODES[self.size_mode]['label']}")
+        self.area.queue_draw()
+
+    def on_key_press(self, widget, event):
+        if self.collapsed:
+            return False
+        key = Gdk.keyval_name(event.keyval)
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if key == "Escape":
+            self._toggle_collapse()
+            return True
+        if key in ("Tab", "ISO_Left_Tab"):
+            self.active_tab = "todos" if self.active_tab == "sessions" else "sessions"
+            self._update_size()
+            self.area.queue_draw()
+            return True
+        if ctrl and key == "1":
+            self.active_tab = "sessions"
+            self._update_size()
+            self.area.queue_draw()
+            return True
+        if ctrl and key == "2":
+            self.active_tab = "todos"
+            self._update_size()
+            self.area.queue_draw()
+            return True
+        if ctrl and key in ("t", "T"):
+            self._cycle_theme()
+            return True
+        if ctrl and key in ("w", "W"):
+            self._toggle_size_mode()
+            return True
+        return False
 
     def _has_active_session(self) -> bool:
         return any(s.get("status") in ACTIVE for s in self.sessions)
@@ -482,7 +582,7 @@ class ClawdStudioWindow(Gtk.Window):
         return self.pomo_end_ts > time.time()
 
     def _measure_todo_title_height(self, title: str) -> int:
-        card_w = HUD_W - SHADOW_PAD * 2 - 28
+        card_w = self._panel_w() - SHADOW_PAD * 2 - 28
         max_w = card_w - 104
         layout = self.area.create_pango_layout(title or "")
         layout.set_font_description(Pango.FontDescription("Noto Sans CJK SC Medium 9.2"))
@@ -522,7 +622,7 @@ class ClawdStudioWindow(Gtk.Window):
                 content_h = ROW_H
             else:
                 content_h = sum(heights) + max(0, len(heights) - 1) * ROW_GAP
-        view_h = min(content_h, MAX_LIST_H)
+        view_h = min(content_h, self._max_list_h())
         return content_h, view_h
 
     def _calc_size(self) -> tuple:
@@ -543,7 +643,7 @@ class ClawdStudioWindow(Gtk.Window):
         if self.scroll_y[self.active_tab] > ms:
             self.scroll_y[self.active_tab] = ms
         body_h = view_h + 12 + extra
-        return (HUD_W, SHADOW_PAD * 2 + HEADER_H + body_h + FOOTER_H)
+        return (self._panel_w(), SHADOW_PAD * 2 + HEADER_H + body_h + FOOTER_H)
 
     def on_scroll(self, widget, event):
         if self.collapsed:
@@ -680,6 +780,7 @@ class ClawdStudioWindow(Gtk.Window):
         # Reload sessions + todos every 0.8s
         if now - self.last_reload >= 0.8:
             self.sessions = self.title_enricher.enrich(load_sessions())
+            self.transitions.update(self.sessions, now)
             self.todos = db.list_today_tasks()
             if self.desk.available:
                 self.desk.refresh(min_interval=55.0 if self.collapsed else 12.0)
@@ -697,10 +798,12 @@ class ClawdStudioWindow(Gtk.Window):
             self.last_remind_check = now
             reloaded = True
 
+        flashes = self.transitions.active_flashes(now)
         need_anim = (
             self._has_active_session()
             or self._has_nagging_todo()
             or self._pomo_active()
+            or any(flashes.values())
             or now < self.flash_until
             or now < self.toast_until
         )
@@ -812,8 +915,7 @@ class ClawdStudioWindow(Gtk.Window):
         if event.button == 1 and self.pressing:
             self.pressing = False
             if self.moved:
-                x, y = self.get_position()
-                save_pos(x, y)
+                self._snap_and_save_pos()
             elif not self.collapsed:
                 if self.active_tab == "sessions":
                     for rect, sess in self.session_card_rects:
@@ -998,9 +1100,14 @@ class ClawdStudioWindow(Gtk.Window):
             ("📝 打开今日日报 (Markdown)", self._open_daily_report),
             ("✨ 立即用 Codex 总结今日", self._run_codex_recap_async),
             (toggle_label, self._toggle_collapse),
+            (f"🎨 切换主题 (Ctrl+T)：{core.THEME_LABELS.get(self.theme_name, self.theme_name)}", self._cycle_theme),
+            (f"↔ 切换窗口尺寸 (Ctrl+W)：{core.SIZE_MODES[self.size_mode]['label']}", self._toggle_size_mode),
+            ("⬆ 移回屏幕顶部居中", self._reset_to_top_center),
             ("📌 贴回桌宠旁边", self._snap_to_pet),
             ("🧹 清理已完成任务", self._clear_current_done),
         ]
+        if self.desk.available:
+            actions.insert(1, ("📊 打开本地待办台账 / 工作总结", lambda: self._show_toast(self.desk.open_local_page())))
         for label, cb in actions:
             item = Gtk.MenuItem(label=label)
             item.connect("activate", lambda *_, fn=cb: fn())
@@ -1104,16 +1211,20 @@ class ClawdStudioWindow(Gtk.Window):
         cr.restore()
 
     def _draw_mini_capsule(self, cr, w, h):
+        th = self._theme()
         x = SHADOW_PAD
         y = SHADOW_PAD
         pw = w - SHADOW_PAD * 2
         ph = h - SHADOW_PAD * 2
         r = ph / 2.0
         active = self._has_active_session() or self._pomo_active()
+        waiting_cnt = sum(1 for s in self.sessions if s.get("status") == "WAITING_FOR_INPUT")
         running_cnt = sum(1 for s in self.sessions if s.get("status") in ACTIVE)
         done_sess_cnt = sum(1 for s in self.sessions if s.get("status") == "DONE")
         unread_cnt = sum(1 for s in self.sessions if s.get("unread"))
         todo_rem = sum(1 for t in self.todos if t["status"] == "todo")
+        cands_cnt = len(self.desk.data.get("items", [])) if self.desk.available else 0
+        flashes = self.transitions.active_flashes()
 
         self.header_rect = (x, y, pw, ph)
         self.tab_sessions_rect = (0, 0, 0, 0)
@@ -1123,48 +1234,69 @@ class ClawdStudioWindow(Gtk.Window):
 
         for i in range(5, 0, -1):
             rounded_rect(cr, x - i + 1, y - i + 3, pw + i * 2, ph + i * 2, r + i)
-            cr.set_source_rgba(0.12, 0.09, 0.06, 0.045)
+            cr.set_source_rgba(*th["shadow"])
             cr.fill()
 
         rounded_rect(cr, x, y, pw, ph, r)
-        cr.set_source_rgba(0.980, 0.973, 0.957, 0.97)
+        cr.set_source_rgba(*th["pill_bg"])
         cr.fill()
 
+        # Transition-only brief flash highlight (no false alarms on startup or routine polls)
+        if flashes.get("waiting") or flashes.get("unread") or flashes.get("running"):
+            flash_col = th["amber"] if flashes.get("waiting") else th["accent"]
+            rounded_rect(cr, x, y, pw, ph, r)
+            cr.set_source_rgba(flash_col[0], flash_col[1], flash_col[2], 0.16)
+            cr.fill()
+            border_col = (flash_col[0], flash_col[1], flash_col[2], 0.85)
+            border_w = 1.8
+        elif waiting_cnt > 0:
+            border_col = (th["amber"][0], th["amber"][1], th["amber"][2], 0.78)
+            border_w = 1.5
+        else:
+            border_col = (th["accent"][0], th["accent"][1], th["accent"][2], 0.48 if active else 0.28)
+            border_w = 1.2
+
         rounded_rect(cr, x + 0.5, y + 0.5, pw - 1, ph - 1, r)
-        cr.set_source_rgba(0.851, 0.467, 0.341, 0.48 if active else 0.26)
-        cr.set_line_width(1.2)
+        cr.set_source_rgba(*border_col)
+        cr.set_line_width(border_w)
         cr.stroke()
 
         self._draw_clawd_mascot(cr, x + 12, y + 13, active, scale=0.85)
 
+        cand_suffix = f" · ✉{cands_cnt}" if cands_cnt > 0 else ""
         if self._pomo_active():
             rem = max(0, int(self.pomo_end_ts - time.time()))
             label = f"🍅 {rem // 60:02d}:{rem % 60:02d} · {running_cnt} 运行 · ✔ {done_sess_cnt}"
-            col = (0.761, 0.349, 0.216, 0.98)
+            col = th["accent"]
+        elif waiting_cnt > 0:
+            label = f"? {waiting_cnt} 待回复 · {running_cnt} 活跃 · {todo_rem} 待办{cand_suffix}"
+            col = th["amber"]
         elif running_cnt > 0:
             unr = f" · ✦{unread_cnt}待看" if unread_cnt else f" · ✔{done_sess_cnt}完成"
-            label = f"● {running_cnt} 运行{unr} · {todo_rem} 待办"
-            col = (0.761, 0.349, 0.216, 0.98)
+            label = f"● {running_cnt} 运行{unr} · {todo_rem} 待办{cand_suffix}"
+            col = th["accent"]
         elif unread_cnt > 0:
-            label = f"✦ {unread_cnt} 待看 · ✔ {done_sess_cnt} 完成 · {todo_rem} 待办"
-            col = (0.761, 0.349, 0.216, 0.98)
+            label = f"✦ {unread_cnt} 待看 · ✔ {done_sess_cnt} 完成 · {todo_rem} 待办{cand_suffix}"
+            col = th["accent"]
         else:
-            label = f"✔ {done_sess_cnt} 完成 · {todo_rem} 待办"
-            col = (0.016, 0.471, 0.341, 0.95) if todo_rem == 0 else (0.35, 0.31, 0.27, 0.95)
+            label = f"✔ {done_sess_cnt} 完成 · {todo_rem} 待办{cand_suffix}"
+            col = th["green"] if todo_rem == 0 else th["text_primary"]
 
-        self._draw_text(cr, label, x + 44, y + 13, "Noto Sans CJK SC Bold 8.8", col, max_w=pw - 78)
+        self._draw_text(cr, label, x + 44, y + 13, "Noto Sans CJK SC Bold 8.6", col, max_w=pw - 78)
 
         tx = x + pw - 28
         ty = y + 10
         self.toggle_btn_rect = (tx - 2, ty - 2, 24, 24)
         if self.hover_target == "toggle":
+            cr.new_path()
             cr.arc(tx + 10, ty + 12, 10, 0, 2 * math.pi)
-            cr.set_source_rgba(0.851, 0.467, 0.341, 0.14)
+            cr.set_source_rgba(*th["accent"][:3], 0.16)
             cr.fill()
+        cr.new_path()
         cr.move_to(tx + 6, ty + 10)
         cr.line_to(tx + 10, ty + 14.5)
         cr.line_to(tx + 14, ty + 10)
-        cr.set_source_rgba(0.541, 0.506, 0.459, 0.95)
+        cr.set_source_rgba(*th["text_secondary"])
         cr.set_line_width(1.7)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
@@ -1196,43 +1328,55 @@ class ClawdStudioWindow(Gtk.Window):
         self.cand_rects = []
 
         # Shadow
+        th = self._theme()
         for i in range(6, 0, -1):
             rounded_rect(cr, x - i + 1, y - i + 4, pw + i * 2, ph + i * 2, 16 + i)
-            cr.set_source_rgba(0.12, 0.09, 0.06, 0.042)
+            cr.set_source_rgba(*th["shadow"])
             cr.fill()
 
-        # Alabaster card
+        # Themed panel surface (warm alabaster / studio dark / liquid glass)
+        bg_grad = cairo.LinearGradient(x, y, x, y + ph)
+        bg_grad.add_color_stop_rgba(0.0, *th["bg"])
+        bg_grad.add_color_stop_rgba(1.0, *th["bg_bot"])
         rounded_rect(cr, x, y, pw, ph, 16)
-        cr.set_source_rgba(0.980, 0.973, 0.957, 0.978)
+        cr.set_source(bg_grad)
         cr.fill()
 
         cr.save()
         rounded_rect(cr, x, y, pw, ph, 16)
         cr.clip()
 
-        g1 = cairo.RadialGradient(x + pw * 0.92, y + 10, 6, x + pw * 0.92, y + 10, 175)
-        g1.add_color_stop_rgba(0.0, 0.980, 0.800, 0.082, 0.16)
-        g1.add_color_stop_rgba(1.0, 0.980, 0.800, 0.082, 0.0)
-        cr.set_source(g1)
-        cr.paint()
+        if self.theme_name == "warm":
+            g1 = cairo.RadialGradient(x + pw * 0.92, y + 10, 6, x + pw * 0.92, y + 10, 175)
+            g1.add_color_stop_rgba(0.0, 0.980, 0.800, 0.082, 0.16)
+            g1.add_color_stop_rgba(1.0, 0.980, 0.800, 0.082, 0.0)
+            cr.set_source(g1)
+            cr.paint()
 
-        g2 = cairo.RadialGradient(x + 24, y + ph - 10, 6, x + 24, y + ph - 10, 180)
-        g2.add_color_stop_rgba(0.0, 0.851, 0.467, 0.341, 0.11)
-        g2.add_color_stop_rgba(1.0, 0.851, 0.467, 0.341, 0.0)
-        cr.set_source(g2)
-        cr.paint()
+            g2 = cairo.RadialGradient(x + 24, y + ph - 10, 6, x + 24, y + ph - 10, 180)
+            g2.add_color_stop_rgba(0.0, 0.851, 0.467, 0.341, 0.11)
+            g2.add_color_stop_rgba(1.0, 0.851, 0.467, 0.341, 0.0)
+            cr.set_source(g2)
+            cr.paint()
+        elif self.theme_name == "glass":
+            sheen = cairo.LinearGradient(x, y, x, y + 48)
+            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.42)
+            sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+            cr.rectangle(x, y, pw, 48)
+            cr.set_source(sheen)
+            cr.fill()
 
         top_bar = cairo.LinearGradient(x, y, x + pw, y)
         top_bar.add_color_stop_rgb(0.0, 0.851, 0.467, 0.341)
         top_bar.add_color_stop_rgb(0.55, 0.961, 0.620, 0.043)
         top_bar.add_color_stop_rgb(1.0, 0.992, 0.878, 0.278)
-        cr.rectangle(x, y, pw, 3.2)
+        cr.rectangle(x, y, pw, 3.0)
         cr.set_source(top_bar)
         cr.fill()
         cr.restore()
 
         rounded_rect(cr, x + 0.5, y + 0.5, pw - 1, ph - 1, 16)
-        cr.set_source_rgba(0.906, 0.875, 0.827, 0.95)
+        cr.set_source_rgba(*th["border"])
         cr.set_line_width(1.1)
         cr.stroke()
 
@@ -1249,7 +1393,7 @@ class ClawdStudioWindow(Gtk.Window):
             x + 44,
             y + 20,
             "Noto Sans CJK SC Bold 9",
-            (0.122, 0.118, 0.114, 0.95),
+            th["text_primary"],
             letter_spacing=900,
         )
 
@@ -1258,13 +1402,15 @@ class ClawdStudioWindow(Gtk.Window):
         ty = y + 17
         self.toggle_btn_rect = (tx - 3, ty - 2, 22, 24)
         if self.hover_target == "toggle":
+            cr.new_path()
             cr.arc(tx + 8, ty + 11, 10, 0, 2 * math.pi)
-            cr.set_source_rgba(0.851, 0.467, 0.341, 0.14)
+            cr.set_source_rgba(*th["accent"][:3], 0.14)
             cr.fill()
+        cr.new_path()
         cr.move_to(tx + 4.5, ty + 13)
         cr.line_to(tx + 8, ty + 9)
         cr.line_to(tx + 11.5, ty + 13)
-        cr.set_source_rgba(0.541, 0.506, 0.459, 0.92)
+        cr.set_source_rgba(*th["text_secondary"])
         cr.set_line_width(1.6)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
@@ -1276,10 +1422,10 @@ class ClawdStudioWindow(Gtk.Window):
         seg_x = tx - 10 - seg_w
         seg_y = y + 15
         rounded_rect(cr, seg_x, seg_y, seg_w, seg_h, 9)
-        cr.set_source_rgba(0.937, 0.918, 0.878, 1.0)  # #EFEAE0
+        cr.set_source_rgba(*th["seg_bg"])
         cr.fill()
         rounded_rect(cr, seg_x + 0.5, seg_y + 0.5, seg_w - 1, seg_h - 1, 9)
-        cr.set_source_rgba(0.898, 0.867, 0.816, 1.0)
+        cr.set_source_rgba(*th["border"])
         cr.set_line_width(0.8)
         cr.stroke()
 
@@ -1289,7 +1435,7 @@ class ClawdStudioWindow(Gtk.Window):
 
         active_rect = self.tab_sessions_rect if self.active_tab == "sessions" else self.tab_todos_rect
         rounded_rect(cr, *active_rect, 7)
-        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+        cr.set_source_rgba(*th["seg_active"])
         cr.fill()
 
         self._draw_text(
@@ -1298,7 +1444,7 @@ class ClawdStudioWindow(Gtk.Window):
             self.tab_sessions_rect[0],
             seg_y + 5.5,
             "Noto Sans CJK SC Bold 8" if self.active_tab == "sessions" else "Noto Sans CJK SC 8",
-            (0.122, 0.118, 0.114, 0.98) if self.active_tab == "sessions" else (0.486, 0.451, 0.408, 0.90),
+            th["text_primary"] if self.active_tab == "sessions" else th["text_secondary"],
             max_w=half_w,
             align="center",
         )
@@ -1308,7 +1454,7 @@ class ClawdStudioWindow(Gtk.Window):
             self.tab_todos_rect[0],
             seg_y + 5.5,
             "Noto Sans CJK SC Bold 8" if self.active_tab == "todos" else "Noto Sans CJK SC 8",
-            (0.122, 0.118, 0.114, 0.98) if self.active_tab == "todos" else (0.486, 0.451, 0.408, 0.90),
+            th["text_primary"] if self.active_tab == "todos" else th["text_secondary"],
             max_w=half_w,
             align="center",
         )
@@ -1524,7 +1670,40 @@ class ClawdStudioWindow(Gtk.Window):
             is_hover = self.hover_target == "session_card" and self.hover_idx == hit_idx
             is_flashing = (it.get("id") == self.flash_card_id) and (now < self.flash_until)
 
-            if st == "WAITING_FOR_INPUT":
+            th_s = self._theme()
+            if th_s["dark"]:
+                card_bg = th_s["surface_hover"] if is_hover else (th_s["surface"] if st in ACTIVE else th_s["surface_done"])
+                if st == "WAITING_FOR_INPUT":
+                    card_bd = th_s["amber"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "待回复"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "RUNNING":
+                    card_bd = th_s["accent"] if is_hover else th_s["border"]
+                    accent = th_s["accent"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "运行中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["accent"]
+                elif st == "BG_WAIT":
+                    card_bd = th_s["amber"] if is_hover else th_s["border"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "后台中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "ERROR":
+                    card_bd = th_s["red"]
+                    accent = th_s["red"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["red_soft"], th_s["red"], "出错了"
+                    time_txt, time_col = fmt_ago(now - since), th_s["red"]
+                else:
+                    is_unread = bool(it.get("unread"))
+                    card_bd = th_s["accent"] if (is_unread or is_hover) else th_s["border"]
+                    accent = th_s["green"][:3]
+                    if is_unread:
+                        pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "✦ 未读"
+                    else:
+                        pill_bg, pill_fg, pill_txt = None, th_s["green"], "回复完成"
+                    time_txt, time_col = fmt_ago(now - since), th_s["accent"] if is_unread else th_s["text_muted"]
+                title_col = th_s["text_primary"]
+            elif st == "WAITING_FOR_INPUT":
                 card_bg = (1.0, 0.985, 0.945, 0.99)
                 card_bd = (0.910, 0.520, 0.080, 0.85) if is_hover else (0.945, 0.720, 0.340, 1.0)
                 accent = (0.910, 0.520, 0.080)
@@ -1582,7 +1761,40 @@ class ClawdStudioWindow(Gtk.Window):
             cr.stroke()
 
             icon_cx, icon_cy = card_x + 20, cy + ch / 2.0
-            if st == "WAITING_FOR_INPUT":
+            th_s = self._theme()
+            if th_s["dark"]:
+                card_bg = th_s["surface_hover"] if is_hover else (th_s["surface"] if st in ACTIVE else th_s["surface_done"])
+                if st == "WAITING_FOR_INPUT":
+                    card_bd = th_s["amber"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "待回复"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "RUNNING":
+                    card_bd = th_s["accent"] if is_hover else th_s["border"]
+                    accent = th_s["accent"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "运行中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["accent"]
+                elif st == "BG_WAIT":
+                    card_bd = th_s["amber"] if is_hover else th_s["border"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "后台中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "ERROR":
+                    card_bd = th_s["red"]
+                    accent = th_s["red"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["red_soft"], th_s["red"], "出错了"
+                    time_txt, time_col = fmt_ago(now - since), th_s["red"]
+                else:
+                    is_unread = bool(it.get("unread"))
+                    card_bd = th_s["accent"] if (is_unread or is_hover) else th_s["border"]
+                    accent = th_s["green"][:3]
+                    if is_unread:
+                        pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "✦ 未读"
+                    else:
+                        pill_bg, pill_fg, pill_txt = None, th_s["green"], "回复完成"
+                    time_txt, time_col = fmt_ago(now - since), th_s["accent"] if is_unread else th_s["text_muted"]
+                title_col = th_s["text_primary"]
+            elif st == "WAITING_FOR_INPUT":
                 cr.new_sub_path()
                 cr.arc(icon_cx, icon_cy, 7.8, 0, 2 * math.pi)
                 cr.set_source_rgba(0.910, 0.520, 0.080, 0.18)
@@ -1616,22 +1828,24 @@ class ClawdStudioWindow(Gtk.Window):
                 cr.stroke()
 
             # Row 1: Client badge + fixed-color project pill + status pill & timer
+            th = self._theme()
+            is_dark = th["dark"]
             meta_x = card_x + 36
-            c_r, c_g, c_b = cinfo["rgb_light"]
+            c_r, c_g, c_b = cinfo["rgb_dark"] if is_dark else cinfo["rgb_light"]
             client_font = "Noto Sans CJK SC Bold 7.8"
             self._draw_text(cr, cinfo["label"], meta_x, cy + 8, client_font, (c_r, c_g, c_b, 0.96))
             meta_x += self._measure_text_w(cr, cinfo["label"], client_font) + 6
 
             if proj:
-                pr, pg, pb = core.project_color_rgb(proj, dark=False)
+                pr, pg, pb = core.project_color_rgb(proj, dark=is_dark)
                 proj_font = "Noto Sans CJK SC Bold 7.4"
                 max_pw = max(40.0, (card_x + draw_w - 118) - meta_x)
                 pw_txt = min(max_pw - 10, self._measure_text_w(cr, proj, proj_font))
                 rounded_rect(cr, meta_x, cy + 6.5, pw_txt + 10, 15.5, 7.5)
-                cr.set_source_rgba(pr, pg, pb, 0.12)
+                cr.set_source_rgba(pr, pg, pb, 0.18 if is_dark else 0.12)
                 cr.fill()
                 rounded_rect(cr, meta_x + 0.5, cy + 7.0, pw_txt + 9, 14.5, 7.0)
-                cr.set_source_rgba(pr, pg, pb, 0.30)
+                cr.set_source_rgba(pr, pg, pb, 0.38 if is_dark else 0.30)
                 cr.set_line_width(0.75)
                 cr.stroke()
                 self._draw_text(cr, proj, meta_x + 5, cy + 7.8, proj_font, (pr, pg, pb, 1.0), max_w=pw_txt + 2)
@@ -1657,7 +1871,7 @@ class ClawdStudioWindow(Gtk.Window):
             # Row 2 (+ optional Row 3): Bold title + secondary latest request preview
             self._draw_text(cr, ttl, card_x + 36, cy + 27, "Noto Sans CJK SC Bold 9.3", title_col, max_w=draw_w - 48)
             if prev:
-                self._draw_text(cr, prev, card_x + 36, cy + 49, "Noto Sans CJK SC 8.0", (0.486, 0.451, 0.408, 0.92), max_w=draw_w - 48)
+                self._draw_text(cr, prev, card_x + 36, cy + 49, "Noto Sans CJK SC 8.0", th["text_secondary"], max_w=draw_w - 48)
 
         cr.restore()
         self._draw_scrollbar(cr, card_x + card_w - 2, list_top, view_h, content_h, scroll_y)
@@ -1815,7 +2029,12 @@ class ClawdStudioWindow(Gtk.Window):
             self.todo_row_rects.append((card_r, check_r, pomo_r, t))
             is_hover = self.hover_target in ("todo_card", "todo_pomo") and self.hover_idx == hit_idx
 
-            if is_done:
+            th_t = self._theme()
+            if th_t["dark"]:
+                bg = th_t["surface_done"] if is_done else (th_t["surface_hover"] if is_hover else th_t["surface"])
+                bd = th_t["accent"] if (is_nag or is_hover) else th_t["border"]
+                bd_w = 1.6 if is_nag else (1.2 if is_hover else 1.0)
+            elif is_done:
                 bg = (0.957, 0.945, 0.918, 0.85)
                 bd = (0.906, 0.886, 0.843, 1.0)
                 bd_w = 1.0
@@ -1839,6 +2058,7 @@ class ClawdStudioWindow(Gtk.Window):
 
             cx, ccy = card_x + 20, cy + 19
             if is_done:
+                cr.new_path()
                 cr.arc(cx, ccy, 8.0, 0, 2 * math.pi)
                 cr.set_source_rgba(0.063, 0.725, 0.506, 0.92)
                 cr.fill()
@@ -1856,7 +2076,7 @@ class ClawdStudioWindow(Gtk.Window):
                 cr.set_line_width(1.6)
                 cr.stroke()
 
-            title_col = (0.612, 0.580, 0.533, 0.90) if is_done else (0.122, 0.118, 0.114, 0.97)
+            title_col = th_t["text_muted"] if is_done else th_t["text_primary"]
             self._draw_text(
                 cr, t["title"], card_x + 36, cy + 8,
                 "Noto Sans CJK SC Medium 9.2", title_col, max_w=draw_w - 104, strikethrough=is_done, max_lines=3,
