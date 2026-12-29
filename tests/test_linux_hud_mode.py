@@ -45,6 +45,7 @@ class LinuxDualHudModeTests(unittest.TestCase):
             cfg = json.loads((home / ".config/clawd-studio/config.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["hud_mode"], "web")
             self.assertEqual((home / ".local/bin/agy-hud").resolve().name, "agy-hud-web")
+            self.assertTrue((home / ".gemini/config/scripts/clawd_hud_core.py").is_file())
 
             # 2. Explicit CLAWD_HUD_MODE=gtk switches symlink and config
             r2 = self._run_install(home, {"CLAWD_HUD_MODE": "gtk"})

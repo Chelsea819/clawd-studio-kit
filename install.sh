@@ -41,7 +41,7 @@ PY
 )"
 
 # 2. Copy core scripts
-for f in clawd_daily_db.py clawd_sessions.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web agy-hud-gtk; do
+for f in clawd_daily_db.py clawd_sessions.py clawd_hud_core.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web agy-hud-gtk; do
   cp "$KIT_DIR/scripts/$f" "$SCRIPTS_DST/$f"
   chmod +x "$SCRIPTS_DST/$f"
 done
