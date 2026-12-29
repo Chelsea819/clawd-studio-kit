@@ -57,7 +57,7 @@ class TestHudCore(unittest.TestCase):
         self.assertTrue(core.project_color_hex("Clawd Studio").startswith("#"))
         # Windows & POSIX paths both extract project leaf name
         self.assertEqual(core.project_short_name({"workspace": r"C:\Users\dev\my-app"}), "my-app")
-        self.assertEqual(core.project_short_name({"workspace": "code/a100"}), "a100")
+        self.assertEqual(core.project_short_name({"workspace": "projects/demo-app"}), "demo-app")
 
         self.assertEqual(core.resume_command_for_session({"source": "codex", "id": "codex:u1"}), "codex resume u1")
         self.assertEqual(core.resume_command_for_session({"source": "claude", "id": "claude:u2"}), "claude --resume u2")
